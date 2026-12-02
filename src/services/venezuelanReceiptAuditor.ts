@@ -1808,26 +1808,46 @@ export function parseVenezuelanReceiptText(rawText: string): AuditedReceiptResul
       continue;
     }
 
-    if (!nroReferencia && refLabelRegex.test(line) && !/(?:tipo|fecha)\s+de\s+(?:la\s+)?operaci[oó]n/i.test(line)) {
-      const refMatch = line.match(refLabelRegex);
+    if (
+      !nroReferencia &&
+      refLabelRegex.test(line) &&
+      !/(?:tipo|fecha)\s+de\s+(?:la\s+)?operaci[oó]n/i.test(line) &&
+      !/^(?:comprobante|recibo)\s+de\s+(?:operaci[oó]n|pago|transferencia|transacci[oó]n)/i.test(line)
+    ) {
+      const explicitRefMatch = line.match(
+        /(n[uú]mero\s+de\s+referencia|nro\.?\s*(?:de\s*)?referencia|referencia|ref\.?\s*(?:n[°º*o.]?)?|nro\.?\s*(?:de\s*)?operaci[oó]n|n[uú]mero\s+de\s+operaci[oó]n|secuencia|c[oó]digo\s+de\s+operaci[oó]n|id\s*(?:de\s*)?transacci[oó]n|aprobaci[oó]n)/i
+      );
+      const refMatch = explicitRefMatch || line.match(refLabelRegex);
       const afterLabel =
         refMatch && refMatch.index !== undefined
-          ? line.slice(refMatch.index + refMatch[0].length).replace(/^[\s:.,*-]+/, '')
-          : line.replace(refLabelRegex, '').replace(/^[\s:.,*-]+/, '');
-      const firstRefToken = afterLabel.match(/^(\d{4,15})\b/);
-      const sameLineDigits = normalizeReferenciaBancaria(firstRefToken ? firstRefToken[1] : afterLabel);
+          ? line.slice(refMatch.index + refMatch[0].length).replace(/^[\s:.,*#-]+/, '')
+          : line.replace(refLabelRegex, '').replace(/^[\s:.,*#-]+/, '');
+      const hasDateInAfter = /\b\d{1,2}[/-]\d{1,2}[/-](?:20\d{2}|\d{2})\b/.test(afterLabel);
+      const firstRefToken = afterLabel.match(/^(?:n[°º*o.#:-]*\s*)?(\d{4,15})\b/i);
+      const sameLineDigits = firstRefToken
+        ? normalizeReferenciaBancaria(firstRefToken[1])
+        : !hasDateInAfter && /^[\d\s-]+$/.test(afterLabel)
+          ? normalizeReferenciaBancaria(afterLabel)
+          : '';
       if (sameLineDigits) {
         nroReferencia = sameLineDigits;
         continue;
       }
-      if (lines[i + 1] && !authCodeLabelRegex.test(lines[i + 1])) {
+      const isCleanRefNextLine = (candidateLine?: string) =>
+        Boolean(
+          candidateLine &&
+            !authCodeLabelRegex.test(candidateLine) &&
+            !/\b(?:fecha|monto|importe|cuenta|banco|beneficiario|rif|c[eé]dula)\b/i.test(candidateLine) &&
+            !/\b\d{1,2}[/-]\d{1,2}[/-](?:20\d{2}|\d{2})\b/.test(candidateLine)
+        );
+      if (isCleanRefNextLine(lines[i + 1])) {
         const nextLineDigits = normalizeReferenciaBancaria(lines[i + 1]);
         if (nextLineDigits) {
           nroReferencia = nextLineDigits;
           continue;
         }
       }
-      if (lines[i + 2] && lines[i + 1] && lines[i + 1].length <= 4) {
+      if (lines[i + 2] && lines[i + 1] && lines[i + 1].length <= 4 && isCleanRefNextLine(lines[i + 2])) {
         const twoLinesDownDigits = normalizeReferenciaBancaria(lines[i + 2]);
         if (twoLinesDownDigits) {
           nroReferencia = twoLinesDownDigits;
@@ -1850,6 +1870,7 @@ export function parseVenezuelanReceiptText(rawText: string): AuditedReceiptResul
         .replace(/\b\d{1,2}[/-]\d{1,2}[/-](?:20\d{2}|\d{2})\b/g, ' ')
         .replace(/\b20\d{2}[/-]\d{1,2}[/-]\d{1,2}\b/g, ' ')
         .replace(/\b01\d{2}[*•xX#.\-:"'+~_=\d]{8,24}\b/g, ' ')
+        .replace(/\b(?:canc\.?\s*)?(?:fact\.?|factura|nro\.?\s*fact\.?)\s*[:#.-]?\s*\d{4,15}\b/gi, ' ')
         .replace(/\b\d{1,3}(?:[.,]\d{3})+[.,]\d{1,2}\b/g, ' ')
         .replace(/\b\d+[.,]\d{1,2}\b/g, ' ');
 

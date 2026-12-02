@@ -32,8 +32,22 @@ export interface CobroRecord {
 }
 
 const DB_NAME = 'fdv_cobros_offline_db';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 const STORE_NAME = 'cobros_queue';
+const RELACIONES_STORE_NAME = 'relaciones_historial';
+
+export interface RelacionCobrosRecord {
+  id: string;
+  fecha: string;
+  vendedor: string;
+  ruta?: string;
+  cantidadPagos: number;
+  montoTotal: number;
+  pagos: CobroRecord[];
+  syncStatus?: 'synced' | 'pending' | 'error';
+  syncedAt?: string;
+  reconstructed?: boolean;
+}
 
 const SHARE_DB_NAME = 'fdv_whatsapp_share_db';
 const SHARE_DB_VERSION = 1;
@@ -203,6 +217,12 @@ function openCobrosDB(): Promise<IDBDatabase> {
         store.createIndex('syncStatus', 'syncStatus', { unique: false });
         store.createIndex('createdAt', 'createdAt', { unique: false });
       }
+      if (!db.objectStoreNames.contains(RELACIONES_STORE_NAME)) {
+        const relStore = db.createObjectStore(RELACIONES_STORE_NAME, { keyPath: 'id' });
+        relStore.createIndex('vendedor', 'vendedor', { unique: false });
+        relStore.createIndex('fecha', 'fecha', { unique: false });
+        relStore.createIndex('syncStatus', 'syncStatus', { unique: false });
+      }
     };
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error || new Error('Error abriendo IndexedDB'));
@@ -354,5 +374,177 @@ export async function syncCobroToCloud(
       success: false,
       error: errMsg,
     };
+  }
+}
+
+export async function saveRelacionToLocalDB(relacion: RelacionCobrosRecord): Promise<void> {
+  try {
+    const db = await openCobrosDB();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(RELACIONES_STORE_NAME, 'readwrite');
+      const store = tx.objectStore(RELACIONES_STORE_NAME);
+      store.put(relacion);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+    db.close();
+  } catch (err) {
+    console.warn('[OfflineQueue] Error guardando relación en IndexedDB:', err);
+  }
+}
+
+export async function getAllRelacionesFromLocalDB(vendedorFilter?: string): Promise<RelacionCobrosRecord[]> {
+  try {
+    const db = await openCobrosDB();
+    const records = await new Promise<RelacionCobrosRecord[]>((resolve, reject) => {
+      const tx = db.transaction(RELACIONES_STORE_NAME, 'readonly');
+      const store = tx.objectStore(RELACIONES_STORE_NAME);
+      const req = store.getAll();
+      req.onsuccess = () => resolve(Array.isArray(req.result) ? req.result : []);
+      req.onerror = () => reject(req.error);
+    });
+    db.close();
+
+    const normFilter = String(vendedorFilter || '')
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toLowerCase()
+      .replace(/[^a-z0-9]/g, '');
+
+    const filtered =
+      normFilter && normFilter !== 'admin'
+        ? records.filter((r) => {
+            const rk = String(r.vendedor || '')
+              .normalize('NFD')
+              .replace(/[\u0300-\u036f]/g, '')
+              .toLowerCase()
+              .replace(/[^a-z0-9]/g, '');
+            return !rk || rk.includes(normFilter) || normFilter.includes(rk);
+          })
+        : records;
+
+    return filtered.sort((a, b) => String(b.fecha || '').localeCompare(String(a.fecha || '')));
+  } catch (err) {
+    console.warn('[OfflineQueue] Error leyendo relaciones de IndexedDB:', err);
+    return [];
+  }
+}
+
+export async function syncRelacionToCloud(
+  relacion: RelacionCobrosRecord,
+  authHeaders: Record<string, string>
+): Promise<{ success: boolean; relacion?: RelacionCobrosRecord; error?: string }> {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    await saveRelacionToLocalDB({ ...relacion, syncStatus: 'pending' });
+    return {
+      success: false,
+      error: 'Sin señal. La relación quedó resguardada en IndexedDB y se subirá al recuperar conexión.',
+    };
+  }
+
+  try {
+    const lightweightPagos = (relacion.pagos || []).map((p) => ({
+      ...p,
+      // No re-enviar binarios pesados si ya tiene comprobante_url en Supabase Storage
+      image: p.comprobante_url ? undefined : p.image,
+      fileDataUrl: p.comprobante_url ? undefined : p.fileDataUrl,
+    }));
+
+    const res = await fetch('/api/cobros/relaciones', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...authHeaders,
+      },
+      body: JSON.stringify({
+        ...relacion,
+        pagos: lightweightPagos,
+      }),
+    });
+
+    if (!res.ok) {
+      const errBody = await res.json().catch(() => ({}));
+      throw new Error(errBody.error || `HTTP ${res.status}`);
+    }
+
+    const data = await res.json();
+    const syncedRel: RelacionCobrosRecord = {
+      ...relacion,
+      syncStatus: 'synced',
+      syncedAt: data?.syncedAt || new Date().toISOString(),
+    };
+    await saveRelacionToLocalDB(syncedRel);
+    return { success: true, relacion: syncedRel };
+  } catch (err: any) {
+    await saveRelacionToLocalDB({ ...relacion, syncStatus: 'pending' });
+    return { success: false, error: err?.message || 'Error sincronizando relación en la nube' };
+  }
+}
+
+export async function fetchRelacionesFromCloud(
+  vendedor: string | undefined,
+  authHeaders: Record<string, string>
+): Promise<RelacionCobrosRecord[]> {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return [];
+  }
+  try {
+    const q = vendedor ? `?vendedor=${encodeURIComponent(vendedor)}` : '';
+    const res = await fetch(`/api/cobros/relaciones${q}`, {
+      method: 'GET',
+      headers: {
+        Accept: 'application/json',
+        ...authHeaders,
+      },
+    });
+    if (!res.ok) return [];
+    const data = await res.json();
+    return Array.isArray(data?.relaciones) ? data.relaciones : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function hydrateRelacionImagesFromCloud(
+  pagos: CobroRecord[],
+  authHeaders: Record<string, string>
+): Promise<CobroRecord[]> {
+  const needsHydration = (pagos || []).some(
+    (p) => !p.image && !(p.fileDataUrl && p.fileDataUrl.startsWith('data:image/')) && Boolean(p.comprobante_url)
+  );
+  if (!needsHydration) return pagos;
+
+  try {
+    const items = pagos
+      .filter((p) => !p.image && Boolean(p.comprobante_url))
+      .map((p) => ({
+        id: p.id,
+        comprobante_url: p.comprobante_url,
+        fileMimeType: p.fileMimeType,
+      }));
+    if (items.length === 0) return pagos;
+
+    const res = await fetch('/api/cobros/hydrate-images', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...authHeaders,
+      },
+      body: JSON.stringify({ items }),
+    });
+    if (!res.ok) return pagos;
+    const data = await res.json();
+    const map = data?.imagesById || {};
+    return pagos.map((p) => {
+      const hydrated = map[p.id];
+      if (!hydrated) return p;
+      return {
+        ...p,
+        image: hydrated.image || p.image,
+        fileDataUrl: hydrated.fileDataUrl || p.fileDataUrl,
+      };
+    });
+  } catch {
+    return pagos;
   }
 }

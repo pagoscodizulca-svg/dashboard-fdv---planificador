@@ -3814,9 +3814,30 @@ async function startServer() {
 
   let cachedBcvRate = 875.65;
 
+  // Caché en memoria SHA-256 de recibos ya procesados por OCR (evita re-ejecutar Tesseract/IA en reintentos o duplicados)
+  const ocrResultDigestCache = new Map<string, { payload: any; expiresAt: number }>();
+  const OCR_CACHE_TTL_MS = 30 * 60 * 1000;
+  // Semáforo acotado (máx. 2 workers concurrentes de Tesseract/Canvas) para soportar ráfagas de estrés sin agotar RAM
+  let activeLocalOcrWorkers = 0;
+  const MAX_CONCURRENT_LOCAL_OCR = 2;
+  const localOcrWaitQueue: Array<() => void> = [];
+  const withBoundedLocalOcrSlot = async <T>(fn: () => Promise<T>): Promise<T> => {
+    if (activeLocalOcrWorkers >= MAX_CONCURRENT_LOCAL_OCR) {
+      await new Promise<void>((resolve) => localOcrWaitQueue.push(resolve));
+    }
+    activeLocalOcrWorkers++;
+    try {
+      return await fn();
+    } finally {
+      activeLocalOcrWorkers--;
+      const next = localOcrWaitQueue.shift();
+      if (next) next();
+    }
+  };
+
   // AGENTE EXPERTO EN AUDITORÍA BANCARIA Y EXTRACCIÓN DE DATOS FINANCIEROS EN VENEZUELA
-  // Nota: Se emplea rateLimiter sin bloqueo por JWT expirado para evitar fallos 401/403 en campo.
-  app.post("/api/ocr", rateLimiter(10 * 60000, 30, 'OCR Bancario'), async (req: any, res: any) => {
+  // Nota: Se emplea rateLimiter amplio (240 req / 10 min) para soportar ráfagas de múltiples relaciones de 20 líneas en campo.
+  app.post("/api/ocr", rateLimiter(10 * 60000, 240, 'OCR Bancario'), async (req: any, res: any) => {
     try {
       const { imageBase64, mimeType = "image/jpeg", fileName = "" } = req.body || {};
       if (!imageBase64) {
@@ -3830,6 +3851,22 @@ async function startServer() {
       if (!binaryBuffer || binaryBuffer.length < 32) {
         return res.status(400).json({ error: "El archivo del comprobante está vacío o corrupto." });
       }
+
+      const receiptDigest = crypto.createHash("sha256").update(binaryBuffer).digest("hex");
+      const cachedOcr = ocrResultDigestCache.get(receiptDigest);
+      if (cachedOcr && cachedOcr.expiresAt > Date.now()) {
+        return res.json(cachedOcr.payload);
+      }
+      const rememberSuccessfulOcr = (payload: any) => {
+        if (ocrResultDigestCache.size >= 300) {
+          const oldestKey = ocrResultDigestCache.keys().next().value;
+          if (oldestKey) ocrResultDigestCache.delete(oldestKey);
+        }
+        ocrResultDigestCache.set(receiptDigest, {
+          payload,
+          expiresAt: Date.now() + OCR_CACHE_TTL_MS
+        });
+      };
 
       // Detección dinámica real de mimeType por magic bytes + DataURL + extensión
       const actualMime = detectReceiptMimeType(binaryBuffer, mimeType, fileName);
@@ -3867,12 +3904,14 @@ async function startServer() {
             audited.referencia
         );
         if (audited && hasCompleteAiFields) {
-          return res.json({
+          const okPayload = {
             ...audited,
             es_legible: true,
             legible: true,
             lectura_exitosa: true
-          });
+          };
+          rememberSuccessfulOcr(okPayload);
+          return res.json(okPayload);
         }
         aiResult = audited;
         if (geminiExtraction.errorMessage) {
@@ -4142,14 +4181,16 @@ async function startServer() {
               const imgRes = await pdfParser.getImage({ imageBuffer: true, first: 1 });
               const firstPageImgs = imgRes?.pages?.[0]?.images || [];
               if (firstPageImgs.length > 0 && firstPageImgs[0]?.data) {
-                fallbackResult = await runSmartImageOcrWithAntiMoire(Buffer.from(firstPageImgs[0].data));
+                fallbackResult = await withBoundedLocalOcrSlot(() =>
+                  runSmartImageOcrWithAntiMoire(Buffer.from(firstPageImgs[0].data))
+                );
               }
             }
           } finally {
             await pdfParser.destroy().catch(() => {});
           }
         } else if (actualMime.startsWith("image/")) {
-          fallbackResult = await runSmartImageOcrWithAntiMoire(binaryBuffer);
+          fallbackResult = await withBoundedLocalOcrSlot(() => runSmartImageOcrWithAntiMoire(binaryBuffer));
         }
       } catch (localOcrErr: any) {
         console.warn("[OCR COBROS LOCAL] Advertencia en motor local PDF/Tesseract:", localOcrErr?.message);
@@ -4216,12 +4257,14 @@ async function startServer() {
         );
 
         if (hasAnyCombinedField) {
-          return res.json({
+          const okCombined = {
             ...combined,
             es_legible: true,
             legible: true,
             lectura_exitosa: true
-          });
+          };
+          rememberSuccessfulOcr(okCombined);
+          return res.json(okCombined);
         }
       }
 
@@ -4306,7 +4349,66 @@ async function startServer() {
   // ==============================================================
   const COBROS_BUCKET = 'comprobantes-cobros';
   const COBROS_LOCAL_DB_PATH = path.join(process.cwd(), 'cobros_registrados.json');
+  const RELACIONES_LOCAL_DB_PATH = path.join(process.cwd(), 'relaciones_cobros.json');
+  const MAX_PAGOS_POR_RELACION = 20;
   let cobrosBucketInitialized = false;
+  let cobrosDiskWriteQueue: Promise<void> = Promise.resolve();
+
+  const cobrosMemoryStore = new Map<string, any>();
+  const relacionesMemoryStore = new Map<string, any>();
+  const reconstructedRelacionesCache = new Map<string, { items: any[]; expiresAt: number }>();
+  const RECONSTRUCTED_REL_CACHE_TTL_MS = 5 * 60 * 1000;
+
+  try {
+    if (fs.existsSync(COBROS_LOCAL_DB_PATH)) {
+      const initialCobros = JSON.parse(fs.readFileSync(COBROS_LOCAL_DB_PATH, 'utf-8')) || [];
+      if (Array.isArray(initialCobros)) {
+        for (const item of initialCobros) {
+          if (item && item.id) cobrosMemoryStore.set(String(item.id), item);
+        }
+      }
+    }
+  } catch (_e) {}
+
+  try {
+    if (fs.existsSync(RELACIONES_LOCAL_DB_PATH)) {
+      const initialRels = JSON.parse(fs.readFileSync(RELACIONES_LOCAL_DB_PATH, 'utf-8')) || [];
+      if (Array.isArray(initialRels)) {
+        for (const rel of initialRels) {
+          if (rel && rel.id) relacionesMemoryStore.set(String(rel.id), rel);
+        }
+      }
+    }
+  } catch (_e) {}
+
+  const enqueueCobrosDiskFlush = () => {
+    cobrosDiskWriteQueue = cobrosDiskWriteQueue
+      .then(async () => {
+        try {
+          const allCobros = Array.from(cobrosMemoryStore.values())
+            .sort((a, b) => String(b.createdAt || b.syncedAt || '').localeCompare(String(a.createdAt || a.syncedAt || '')))
+            .slice(0, 3000);
+          await fs.promises.writeFile(COBROS_LOCAL_DB_PATH, JSON.stringify(allCobros, null, 2), 'utf-8');
+        } catch (_e) {}
+        try {
+          const allRels = Array.from(relacionesMemoryStore.values())
+            .sort((a, b) => String(b.fecha || '').localeCompare(String(a.fecha || '')))
+            .slice(0, 1000);
+          await fs.promises.writeFile(RELACIONES_LOCAL_DB_PATH, JSON.stringify(allRels, null, 2), 'utf-8');
+        } catch (_e) {}
+      })
+      .catch(() => {});
+    return cobrosDiskWriteQueue;
+  };
+
+  const buildSafeCobroVendorFolder = (raw: string): string =>
+    String(raw || 'VENDEDOR')
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/[^a-zA-Z0-9_-]/g, '_')
+      .replace(/_+/g, '_')
+      .replace(/^_|_$/g, '')
+      .slice(0, 40) || 'VENDEDOR';
 
   async function ensureCobrosBucket() {
     if (cobrosBucketInitialized || !supabase) return;
@@ -4324,6 +4426,60 @@ async function startServer() {
     } catch (err: any) {
       console.warn('[COBROS STORAGE] Advertencia verificando bucket:', err?.message);
     }
+  }
+
+  async function uploadReceiptDataUrlToStorage(
+    fileDataUrl: string,
+    safeVendedor: string,
+    fechaStr: string,
+    safeRef: string,
+    cobroId: string,
+    fileName?: string,
+    fileMimeType?: string
+  ): Promise<{ comprobante_url: string; uploadedMime: string }> {
+    let uploadedMime = String(fileMimeType || 'image/jpeg');
+    if (!fileDataUrl || typeof fileDataUrl !== 'string' || !supabase) {
+      return { comprobante_url: '', uploadedMime };
+    }
+    await ensureCobrosBucket();
+    let base64Part = fileDataUrl.trim();
+    if (base64Part.startsWith('data:')) {
+      const m = base64Part.match(/^data:([^;]+);base64,(.+)$/);
+      if (m) {
+        uploadedMime = m[1];
+        base64Part = m[2];
+      }
+    }
+    const fileBuffer = Buffer.from(base64Part, 'base64');
+    if (fileBuffer.length === 0) return { comprobante_url: '', uploadedMime };
+
+    let ext = 'jpg';
+    if (uploadedMime === 'application/pdf' || String(fileName || '').toLowerCase().endsWith('.pdf')) {
+      ext = 'pdf';
+      uploadedMime = 'application/pdf';
+    } else if (uploadedMime === 'image/png') {
+      ext = 'png';
+    } else if (uploadedMime === 'image/webp') {
+      ext = 'webp';
+    }
+
+    const storagePath = `soportes/${safeVendedor}/${fechaStr}_${safeRef}_${cobroId}.${ext}`;
+    const { error: uploadErr } = await supabase.storage
+      .from(COBROS_BUCKET)
+      .upload(storagePath, fileBuffer, {
+        contentType: uploadedMime,
+        upsert: true
+      });
+
+    if (!uploadErr) {
+      const { data: pubData } = supabase.storage.from(COBROS_BUCKET).getPublicUrl(storagePath);
+      if (pubData?.publicUrl) {
+        return { comprobante_url: pubData.publicUrl, uploadedMime };
+      }
+    } else {
+      console.warn('[COBROS STORAGE] Error subiendo archivo a Supabase Storage:', uploadErr.message);
+    }
+    return { comprobante_url: '', uploadedMime };
   }
 
   app.post("/api/cobros/sync", authenticateToken, async (req: any, res: any) => {
@@ -4355,56 +4511,21 @@ async function startServer() {
       }
 
       const cobroId = String(id || `pago-${Date.now()}`);
-      const safeVendedor = String(vendedor || req.user?.username || 'VENDEDOR')
-        .replace(/[^a-zA-Z0-9_-]/g, '_')
-        .slice(0, 40);
+      const safeVendedor = buildSafeCobroVendorFolder(String(vendedor || req.user?.username || 'VENDEDOR'));
       const safeRef = String(referencia).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 30) || 'ref';
       const fechaStr = String(fecha_pago || new Date().toISOString().split('T')[0]).replace(/[^0-9-]/g, '');
 
-      let comprobante_url = '';
-      let uploadedMime = String(fileMimeType || 'image/jpeg');
-
-      // 1. Subir archivo del comprobante (JPG/PNG/WEBP o PDF) a Supabase Storage
-      if (fileDataUrl && typeof fileDataUrl === 'string' && supabase) {
-        await ensureCobrosBucket();
-        let base64Part = fileDataUrl.trim();
-        if (base64Part.startsWith('data:')) {
-          const m = base64Part.match(/^data:([^;]+);base64,(.+)$/);
-          if (m) {
-            uploadedMime = m[1];
-            base64Part = m[2];
-          }
-        }
-        const fileBuffer = Buffer.from(base64Part, 'base64');
-        if (fileBuffer.length > 0) {
-          let ext = 'jpg';
-          if (uploadedMime === 'application/pdf' || String(fileName || '').toLowerCase().endsWith('.pdf')) {
-            ext = 'pdf';
-            uploadedMime = 'application/pdf';
-          } else if (uploadedMime === 'image/png') {
-            ext = 'png';
-          } else if (uploadedMime === 'image/webp') {
-            ext = 'webp';
-          }
-
-          const storagePath = `soportes/${safeVendedor}/${fechaStr}_${safeRef}_${cobroId}.${ext}`;
-          const { error: uploadErr } = await supabase.storage
-            .from(COBROS_BUCKET)
-            .upload(storagePath, fileBuffer, {
-              contentType: uploadedMime,
-              upsert: true
-            });
-
-          if (!uploadErr) {
-            const { data: pubData } = supabase.storage.from(COBROS_BUCKET).getPublicUrl(storagePath);
-            if (pubData?.publicUrl) {
-              comprobante_url = pubData.publicUrl;
-            }
-          } else {
-            console.warn('[COBROS STORAGE] Error subiendo archivo a Supabase Storage:', uploadErr.message);
-          }
-        }
-      }
+      const uploadRes = await uploadReceiptDataUrlToStorage(
+        fileDataUrl,
+        safeVendedor,
+        fechaStr,
+        safeRef,
+        cobroId,
+        fileName,
+        fileMimeType
+      );
+      const comprobante_url = uploadRes.comprobante_url || String(req.body?.comprobante_url || '');
+      const uploadedMime = uploadRes.uploadedMime;
 
       const syncedAt = new Date().toISOString();
       const cobroMetadata = {
@@ -4451,16 +4572,9 @@ async function startServer() {
         await setDoc(doc(db, 'cobros_registrados', cobroId), cobroMetadata, { merge: true });
       } catch (_fsErr) {}
 
-      // 4. Guardar en respaldo local del servidor (cobros_registrados.json)
-      try {
-        let existingList: any[] = [];
-        if (fs.existsSync(COBROS_LOCAL_DB_PATH)) {
-          existingList = JSON.parse(fs.readFileSync(COBROS_LOCAL_DB_PATH, 'utf-8')) || [];
-        }
-        const filtered = existingList.filter((item: any) => item && item.id !== cobroId);
-        filtered.unshift(cobroMetadata);
-        fs.writeFileSync(COBROS_LOCAL_DB_PATH, JSON.stringify(filtered.slice(0, 1000), null, 2), 'utf-8');
-      } catch (_localErr) {}
+      // 4. Guardar en almacén en memoria + respaldo serializado en disco (cero pérdida bajo concurrencia)
+      cobrosMemoryStore.set(cobroId, cobroMetadata);
+      await enqueueCobrosDiskFlush();
 
       return res.json({
         success: true,
@@ -4474,14 +4588,35 @@ async function startServer() {
     }
   });
 
-  // Normaliza nombres de vendedores para cruzar con carpetas de Supabase Storage (ej. "maria briceños" -> "Mar_a_Brice_o")
+  // Normaliza nombres de vendedores y esqueletos consonánticos para cruzar incluso con carpetas legacy con tildes reemplazadas por '_' (ej. "V_ctor_Campos", "Jos__G__Gonz_lez", "_ngel_Navarro", "Mar_a_Brice_o")
   const normalizeCobroVendorKey = (raw: string): string =>
     String(raw || '')
       .normalize('NFD')
       .replace(/[\u0300-\u036f]/g, '')
       .toLowerCase()
-      .replace(/s\b/g, '')
       .replace(/[^a-z0-9]/g, '');
+
+  const normalizeCobroConsonantSkeleton = (raw: string): string =>
+    String(raw || '')
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toLowerCase()
+      .replace(/[aeiou]/g, '')
+      .replace(/[^a-z0-9]/g, '');
+
+  const doesCobroVendorMatch = (candidateRaw: string, filterRaw: string): boolean => {
+    const fKey = normalizeCobroVendorKey(filterRaw);
+    if (!fKey) return true;
+    const cKey = normalizeCobroVendorKey(candidateRaw.replace(/_/g, ' '));
+    if (!cKey) return false;
+    if (cKey === fKey || cKey.includes(fKey) || fKey.includes(cKey)) return true;
+    const fSkel = normalizeCobroConsonantSkeleton(filterRaw);
+    const cSkel = normalizeCobroConsonantSkeleton(candidateRaw.replace(/_/g, ' '));
+    if (fSkel.length >= 5 && cSkel.length >= 5 && (cSkel === fSkel || cSkel.includes(fSkel) || fSkel.includes(cSkel))) {
+      return true;
+    }
+    return false;
+  };
 
   const toVenezuelaDateIso = (isoStr?: string): string => {
     if (!isoStr) return '';
@@ -4491,10 +4626,34 @@ async function startServer() {
     return new Date(d.getTime() - 4 * 3600 * 1000).toISOString().slice(0, 10);
   };
 
+  async function listAllStorageFilesInFolder(prefix: string, maxTotal = 1000): Promise<any[]> {
+    if (!supabase) return [];
+    const collected: any[] = [];
+    let offset = 0;
+    const pageSize = 200;
+    while (offset < maxTotal) {
+      const { data, error } = await supabase.storage.from(COBROS_BUCKET).list(prefix, {
+        limit: pageSize,
+        offset,
+        sortBy: { column: 'created_at', order: 'desc' }
+      });
+      if (error || !Array.isArray(data) || data.length === 0) break;
+      collected.push(...data);
+      if (data.length < pageSize) break;
+      offset += pageSize;
+    }
+    return collected;
+  }
+
   app.get("/api/cobros", authenticateToken, async (req: any, res: any) => {
     try {
-      const vendedorFilter = String(req.query.vendedor || '').trim();
-      const dateFilter = String(req.query.date || '').trim(); // ej. "2026-11-03", "today", "2026-11-03_utc", "all"
+      const userRole = String(req.user?.role || 'VENDEDOR').toUpperCase();
+      const requestedVendor = String(req.query.vendedor || '').trim();
+      const vendedorFilter =
+        userRole === 'ADMIN' || userRole === 'SUPERVISOR'
+          ? requestedVendor
+          : String(req.user?.username || requestedVendor).trim();
+      const dateFilter = String(req.query.date || '').trim();
       const includeImages = req.query.includeImages === 'true';
 
       const targetDateVe =
@@ -4506,42 +4665,24 @@ async function startServer() {
 
       const byId = new Map<string, any>();
 
-      // 1. Leer respaldo local en disco (cobros_registrados.json)
-      if (fs.existsSync(COBROS_LOCAL_DB_PATH)) {
-        try {
-          const localList = JSON.parse(fs.readFileSync(COBROS_LOCAL_DB_PATH, 'utf-8')) || [];
-          for (const item of localList) {
-            if (item && item.id) byId.set(item.id, item);
-          }
-        } catch (_e) {}
+      // 1. Leer almacén en memoria / respaldo local
+      for (const [cid, item] of cobrosMemoryStore.entries()) {
+        if (item && cid) byId.set(cid, item);
       }
 
       // 2. Consultar directamente Supabase Storage (bucket comprobantes-cobros/registros)
       if (supabase) {
         try {
           const { data: folders } = await supabase.storage.from(COBROS_BUCKET).list('registros', { limit: 100 });
-          const targetVendorKey = normalizeCobroVendorKey(vendedorFilter);
-
           const matchingFolders = (folders || []).filter((f: any) => {
             if (!f?.name) return false;
-            if (!targetVendorKey) return true;
-            const folderKey = normalizeCobroVendorKey(f.name.replace(/_/g, ' '));
-            return (
-              folderKey.includes(targetVendorKey) ||
-              targetVendorKey.includes(folderKey) ||
-              (targetVendorKey.includes('maria') && folderKey.includes('mar') && folderKey.includes('brice'))
-            );
+            return doesCobroVendorMatch(f.name, vendedorFilter);
           });
 
           for (const folder of matchingFolders) {
-            const { data: files } = await supabase.storage
-              .from(COBROS_BUCKET)
-              .list(`registros/${folder.name}`, {
-                limit: 300,
-                sortBy: { column: 'created_at', order: 'desc' },
-              });
+            const files = await listAllStorageFilesInFolder(`registros/${folder.name}`, 1000);
 
-            const candidateFiles = (files || []).filter((fileObj: any) => {
+            const candidateFiles = files.filter((fileObj: any) => {
               if (!fileObj?.name || !fileObj.name.endsWith('.json')) return false;
               if (!dateFilter || dateFilter === 'all') return true;
               const createdAtStr = String(fileObj.created_at || '');
@@ -4556,7 +4697,6 @@ async function startServer() {
               return true;
             });
 
-            // Descargar en paralelo (en lotes de 10) los metadatos JSON faltantes
             const batchSize = 10;
             for (let i = 0; i < candidateFiles.length; i += batchSize) {
               const slice = candidateFiles.slice(i, i + batchSize);
@@ -4572,6 +4712,7 @@ async function startServer() {
                       const rec = JSON.parse(await blob.text());
                       if (rec && rec.id) {
                         byId.set(rec.id, rec);
+                        cobrosMemoryStore.set(rec.id, rec);
                       }
                     }
                   } catch (_dlErr) {}
@@ -4588,15 +4729,7 @@ async function startServer() {
       let list = Array.from(byId.values());
 
       if (vendedorFilter) {
-        const targetVendorKey = normalizeCobroVendorKey(vendedorFilter);
-        list = list.filter((item: any) => {
-          const itemKey = normalizeCobroVendorKey(item.vendedor || '');
-          return (
-            itemKey.includes(targetVendorKey) ||
-            targetVendorKey.includes(itemKey) ||
-            (targetVendorKey.includes('maria') && itemKey.includes('maria') && itemKey.includes('briceno'))
-          );
-        });
+        list = list.filter((item: any) => doesCobroVendorMatch(String(item.vendedor || ''), vendedorFilter));
       }
 
       if (dateFilter && dateFilter !== 'all') {
@@ -4613,7 +4746,6 @@ async function startServer() {
         }
       }
 
-      // Ordenar cronológicamente (más recientes primero)
       list.sort((a: any, b: any) =>
         String(b.createdAt || b.syncedAt || '').localeCompare(String(a.createdAt || a.syncedAt || ''))
       );
@@ -4649,6 +4781,418 @@ async function startServer() {
       });
     } catch (err: any) {
       return res.status(500).json({ error: 'Error consultando cobros sincronizados' });
+    }
+  });
+
+  // ============================================================================
+  // PERSISTENCIA INMUTABLE DE HISTORIAL DE RELACIONES ENVIADAS (MÁX. 20 LÍNEAS)
+  // ============================================================================
+  app.post("/api/cobros/relaciones", authenticateToken, async (req: any, res: any) => {
+    try {
+      const body = req.body || {};
+      const rawPagos: any[] = Array.isArray(body.pagos) ? body.pagos : [];
+      if (rawPagos.length === 0) {
+        return res.status(400).json({ error: 'La relación debe contener al menos 1 línea de pago.' });
+      }
+      if (rawPagos.length > MAX_PAGOS_POR_RELACION) {
+        return res.status(400).json({
+          error: `Cada relación admite un máximo estricto de ${MAX_PAGOS_POR_RELACION} líneas de pago (recibidas: ${rawPagos.length}).`
+        });
+      }
+
+      const relId = String(body.id || `rel-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`).trim();
+      const vendedorNombre = String(body.vendedor || req.user?.username || 'VENDEDOR').trim();
+      const safeVendedor = buildSafeCobroVendorFolder(vendedorNombre);
+      const fechaRel = String(body.fecha || new Date().toISOString());
+      const rutaRel = String(body.ruta || rawPagos[0]?.ruta || 'Ruta Comercial');
+
+      // Asegurar que cada soporte dentro de la relación tenga su respaldo en Supabase Storage y metadatos limpios
+      const normalizedPagos = await Promise.all(
+        rawPagos.map(async (p: any, idx: number) => {
+          const pid = String(p.id || `${relId}-p${idx + 1}`);
+          let comprobanteUrl = String(p.comprobante_url || '').trim();
+          let fileMime = String(p.fileMimeType || 'image/jpeg');
+          const inlineDataUrl = p.fileDataUrl || p.image;
+
+          if (!comprobanteUrl && inlineDataUrl && typeof inlineDataUrl === 'string' && inlineDataUrl.startsWith('data:')) {
+            const safeRef = String(p.referencia || `idx${idx + 1}`).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 30) || 'ref';
+            const fechaStr = String(p.fecha_pago || fechaRel.slice(0, 10)).replace(/[^0-9-]/g, '');
+            const uploaded = await uploadReceiptDataUrlToStorage(
+              inlineDataUrl,
+              safeVendedor,
+              fechaStr,
+              safeRef,
+              pid,
+              p.fileName,
+              fileMime
+            );
+            if (uploaded.comprobante_url) {
+              comprobanteUrl = uploaded.comprobante_url;
+              fileMime = uploaded.uploadedMime;
+            }
+          }
+
+          return {
+            id: pid,
+            vendedor: String(p.vendedor || vendedorNombre),
+            ruta: String(p.ruta || rutaRel),
+            metodo_pago: String(p.metodo_pago || 'Pago Móvil'),
+            banco: String(p.banco || 'No especificado'),
+            monto: Number(p.monto) || 0,
+            referencia: String(p.referencia || '').trim(),
+            fecha_pago: String(p.fecha_pago || fechaRel.slice(0, 10)),
+            titular: String(p.titular || ''),
+            rif: String(p.rif || ''),
+            tasa: Number(p.tasa) || 0,
+            codigo_cliente: String(p.codigo_cliente || 'N/A'),
+            nombre_cliente: String(p.nombre_cliente || 'Sin nombre'),
+            factura: String(p.factura || 'N/A'),
+            fileName: p.fileName || null,
+            fileMimeType: fileMime,
+            comprobante_url: comprobanteUrl || null,
+            // Si no hay Supabase configurado (modo local puro), conservar miniatura para reimpresión PDF
+            image: !comprobanteUrl && typeof p.image === 'string' ? p.image : undefined,
+            syncStatus: 'synced' as const,
+            createdAt: String(p.createdAt || fechaRel)
+          };
+        })
+      );
+
+      const montoTotal = Number(
+        normalizedPagos.reduce((acc, item) => acc + Math.round((Number(item.monto) || 0) * 100), 0) / 100
+      );
+      const syncedAt = new Date().toISOString();
+
+      const relacionRecord = {
+        id: relId,
+        fecha: fechaRel,
+        vendedor: vendedorNombre,
+        ruta: rutaRel,
+        cantidadPagos: normalizedPagos.length,
+        montoTotal,
+        pagos: normalizedPagos,
+        syncStatus: 'synced',
+        syncedAt
+      };
+
+      // 1. Persistir en Supabase Storage (`comprobantes-cobros/relaciones/<safeVendedor>/<relId>.json`)
+      if (supabase) {
+        try {
+          await ensureCobrosBucket();
+          const relJsonBuf = Buffer.from(JSON.stringify(relacionRecord, null, 2), 'utf-8');
+          await supabase.storage
+            .from(COBROS_BUCKET)
+            .upload(`relaciones/${safeVendedor}/${relId}.json`, relJsonBuf, {
+              contentType: 'application/json',
+              upsert: true
+            });
+        } catch (supaRelErr: any) {
+          console.warn('[RELACIONES STORAGE] Advertencia subiendo relación a Supabase Storage:', supaRelErr?.message);
+        }
+      }
+
+      // 2. Persistir en memoria + archivo local serializado (`relaciones_cobros.json`)
+      relacionesMemoryStore.set(relId, relacionRecord);
+      await enqueueCobrosDiskFlush();
+
+      return res.json({
+        success: true,
+        syncedAt,
+        relacion: relacionRecord
+      });
+    } catch (err: any) {
+      console.error('[RELACIONES SYNC] Error guardando relación:', err);
+      return res.status(500).json({ error: err?.message || 'Error interno al guardar la relación en el historial.' });
+    }
+  });
+
+  app.get("/api/cobros/relaciones", authenticateToken, async (req: any, res: any) => {
+    try {
+      const userRole = String(req.user?.role || 'VENDEDOR').toUpperCase();
+      const requestedVendor = String(req.query.vendedor || '').trim();
+      const effectiveVendorFilter =
+        userRole === 'ADMIN' || userRole === 'SUPERVISOR'
+          ? requestedVendor
+          : String(req.user?.username || requestedVendor).trim();
+      const reconstructHistorical = req.query.reconstruct !== 'false';
+
+      const byRelId = new Map<string, any>();
+
+      // 1. Cargar relaciones en memoria / disco
+      for (const [rid, rel] of relacionesMemoryStore.entries()) {
+        if (!rel || !rid) continue;
+        if (rid.startsWith('rel-qa-stress-') && req.query.includeQaStress !== 'true') continue;
+        if (!effectiveVendorFilter || doesCobroVendorMatch(String(rel.vendedor || ''), effectiveVendorFilter)) {
+          byRelId.set(rid, rel);
+        }
+      }
+
+      // 2. Hidratar relaciones explícitas desde Supabase Storage (`comprobantes-cobros/relaciones/<folder>/<relId>.json`)
+      if (supabase) {
+        try {
+          const { data: relFolders } = await supabase.storage.from(COBROS_BUCKET).list('relaciones', { limit: 100 });
+          const matchingRelFolders = (relFolders || []).filter((f: any) => {
+            if (!f?.name) return false;
+            return doesCobroVendorMatch(f.name, effectiveVendorFilter);
+          });
+
+          for (const folder of matchingRelFolders) {
+            const files = await listAllStorageFilesInFolder(`relaciones/${folder.name}`, 500);
+            const jsonFiles = files.filter((f: any) => f?.name && f.name.endsWith('.json'));
+            const batchSize = 10;
+            for (let i = 0; i < jsonFiles.length; i += batchSize) {
+              const slice = jsonFiles.slice(i, i + batchSize);
+              await Promise.all(
+                slice.map(async (fileObj: any) => {
+                  const idGuess = fileObj.name.replace(/\.json$/, '');
+                  if (idGuess.startsWith('rel-qa-stress-') && req.query.includeQaStress !== 'true') return;
+                  if (byRelId.has(idGuess)) return;
+                  try {
+                    const { data: blob } = await supabase.storage
+                      .from(COBROS_BUCKET)
+                      .download(`relaciones/${folder.name}/${fileObj.name}`);
+                    if (blob) {
+                      const parsedRel = JSON.parse(await blob.text());
+                      if (parsedRel && parsedRel.id) {
+                        relacionesMemoryStore.set(parsedRel.id, parsedRel);
+                        if (
+                          !effectiveVendorFilter ||
+                          doesCobroVendorMatch(String(parsedRel.vendedor || ''), effectiveVendorFilter)
+                        ) {
+                          byRelId.set(parsedRel.id, parsedRel);
+                        }
+                      }
+                    }
+                  } catch (_e) {}
+                })
+              );
+            }
+          }
+        } catch (supaListErr: any) {
+          console.warn('[RELACIONES GET] Advertencia listando relaciones en Storage:', supaListErr?.message);
+        }
+      }
+
+      // 3. Reconstrucción automática de relaciones históricas enviadas previamente (lotes exactos de 20 líneas por jornada)
+      //    a partir de los cobros respaldados en `comprobantes-cobros/registros` que se habían borrado del navegador del vendedor.
+      if (reconstructHistorical && supabase) {
+        try {
+          const coveredPaymentIds = new Set<string>();
+          const coveredRefsByDay = new Set<string>();
+          for (const rel of byRelId.values()) {
+            for (const p of rel.pagos || []) {
+              if (p?.id) coveredPaymentIds.add(String(p.id));
+              if (p?.referencia && p?.fecha_pago) {
+                coveredRefsByDay.add(`${normalizeCobroVendorKey(rel.vendedor)}::${p.fecha_pago}::${String(p.referencia).trim()}`);
+              }
+            }
+          }
+
+          const todayVe = toVenezuelaDateIso(new Date().toISOString());
+          const { data: regFolders } = await supabase.storage.from(COBROS_BUCKET).list('registros', { limit: 100 });
+          const matchingRegFolders = (regFolders || []).filter((f: any) => {
+            if (!f?.name) return false;
+            return doesCobroVendorMatch(f.name, effectiveVendorFilter);
+          });
+
+          for (const folder of matchingRegFolders) {
+            const cachedRecon = reconstructedRelacionesCache.get(folder.name);
+            if (cachedRecon && cachedRecon.expiresAt > Date.now()) {
+              for (const r of cachedRecon.items) {
+                if (!byRelId.has(r.id)) byRelId.set(r.id, r);
+              }
+              continue;
+            }
+            const folderReconstructed: any[] = [];
+            const files = await listAllStorageFilesInFolder(`registros/${folder.name}`, 600);
+            const pastJsonFiles = files.filter((f: any) => {
+              if (!f?.name || !f.name.endsWith('.json')) return false;
+              if (f.name.startsWith('pago-qa-stress-')) return false;
+              const idGuess = f.name.replace(/\.json$/, '');
+              if (coveredPaymentIds.has(idGuess)) return false;
+              const createdDayVe = toVenezuelaDateIso(String(f.created_at || ''));
+              return Boolean(createdDayVe && createdDayVe < todayVe);
+            });
+
+            const orphanCobros: any[] = [];
+            const batchSize = 15;
+            for (let i = 0; i < pastJsonFiles.length; i += batchSize) {
+              const slice = pastJsonFiles.slice(i, i + batchSize);
+              await Promise.all(
+                slice.map(async (fileObj: any) => {
+                  const idGuess = fileObj.name.replace(/\.json$/, '');
+                  const cached = cobrosMemoryStore.get(idGuess);
+                  if (cached) {
+                    orphanCobros.push(cached);
+                    return;
+                  }
+                  try {
+                    const { data: blob } = await supabase.storage
+                      .from(COBROS_BUCKET)
+                      .download(`registros/${folder.name}/${fileObj.name}`);
+                    if (blob) {
+                      const rec = JSON.parse(await blob.text());
+                      if (rec && rec.id) {
+                        cobrosMemoryStore.set(rec.id, rec);
+                        orphanCobros.push(rec);
+                      }
+                    }
+                  } catch (_e) {}
+                })
+              );
+            }
+
+            // Agrupar por (vendedor, día Venezuela de envío) deduplicando referencias repetidas ese mismo día
+            const byDayGroups = new Map<string, any[]>();
+            const seenRefInRecon = new Set<string>();
+            orphanCobros.sort((a, b) =>
+              String(a.createdAt || a.syncedAt || '').localeCompare(String(b.createdAt || b.syncedAt || ''))
+            );
+
+            for (const c of orphanCobros) {
+              if (!c || !c.id || coveredPaymentIds.has(String(c.id))) continue;
+              const veDay = toVenezuelaDateIso(c.createdAt || c.syncedAt);
+              if (!veDay || veDay >= todayVe) continue;
+              const vKey = normalizeCobroVendorKey(c.vendedor || folder.name);
+              const refDedupKey = `${vKey}::${c.fecha_pago || veDay}::${String(c.referencia || '').trim()}`;
+              if (coveredRefsByDay.has(refDedupKey) || seenRefInRecon.has(refDedupKey)) continue;
+              seenRefInRecon.add(refDedupKey);
+
+              const groupKey = `${vKey}::${veDay}`;
+              const arr = byDayGroups.get(groupKey) || [];
+              arr.push(c);
+              byDayGroups.set(groupKey, arr);
+            }
+
+            for (const [groupKey, dayPayments] of byDayGroups.entries()) {
+              const [vKey, veDay] = groupKey.split('::');
+              for (let chunkIdx = 0; chunkIdx < dayPayments.length; chunkIdx += MAX_PAGOS_POR_RELACION) {
+                const slice20 = dayPayments.slice(chunkIdx, chunkIdx + MAX_PAGOS_POR_RELACION);
+                const partNum = Math.floor(chunkIdx / MAX_PAGOS_POR_RELACION) + 1;
+                const syntheticId = `rel-hist-${vKey}-${veDay}-p${partNum}`;
+                if (byRelId.has(syntheticId)) continue;
+                const lastPaymentTs = slice20[slice20.length - 1]?.createdAt || `${veDay}T20:00:00.000Z`;
+                const montoTotal = Number(
+                  slice20.reduce((acc, item) => acc + Math.round((Number(item.monto) || 0) * 100), 0) / 100
+                );
+                const reconstructedRel = {
+                  id: syntheticId,
+                  fecha: lastPaymentTs,
+                  vendedor: slice20[0]?.vendedor || folder.name.replace(/_/g, ' '),
+                  ruta: slice20[0]?.ruta || 'Ruta Comercial',
+                  cantidadPagos: slice20.length,
+                  montoTotal,
+                  pagos: slice20,
+                  syncStatus: 'synced',
+                  reconstructed: true
+                };
+                byRelId.set(syntheticId, reconstructedRel);
+                folderReconstructed.push(reconstructedRel);
+              }
+            }
+            reconstructedRelacionesCache.set(folder.name, {
+              items: folderReconstructed,
+              expiresAt: Date.now() + RECONSTRUCTED_REL_CACHE_TTL_MS
+            });
+          }
+        } catch (reconErr: any) {
+          console.warn('[RELACIONES RECONSTRUCT] Advertencia reconstruyendo historial:', reconErr?.message);
+        }
+      }
+
+      const relacionesList = Array.from(byRelId.values()).sort((a, b) =>
+        String(b.fecha || '').localeCompare(String(a.fecha || ''))
+      );
+
+      return res.json({
+        success: true,
+        total: relacionesList.length,
+        relaciones: relacionesList
+      });
+    } catch (err: any) {
+      return res.status(500).json({ error: 'Error consultando el historial de relaciones' });
+    }
+  });
+
+  // Hidrata en lote las imágenes Base64 desde Supabase Storage al exportar PDF desde el Historial
+  app.post("/api/cobros/hydrate-images", authenticateToken, async (req: any, res: any) => {
+    try {
+      const items: any[] = Array.isArray(req.body?.items) ? req.body.items.slice(0, MAX_PAGOS_POR_RELACION) : [];
+      const imagesById: Record<string, { image?: string; fileDataUrl?: string }> = {};
+      const batchSize = 6;
+      for (let i = 0; i < items.length; i += batchSize) {
+        const slice = items.slice(i, i + batchSize);
+        await Promise.all(
+          slice.map(async (item: any) => {
+            const pid = String(item?.id || '').trim();
+            const url = String(item?.comprobante_url || '').trim();
+            if (!pid || !url || !/^https?:\/\//i.test(url)) return;
+            try {
+              const imgRes = await fetch(url);
+              if (imgRes.ok) {
+                const arrBuf = await imgRes.arrayBuffer();
+                const mime = item.fileMimeType || imgRes.headers.get('content-type') || 'image/jpeg';
+                const b64 = Buffer.from(arrBuf).toString('base64');
+                const dataUrl = `data:${mime};base64,${b64}`;
+                imagesById[pid] = {
+                  image: mime === 'application/pdf' ? undefined : dataUrl,
+                  fileDataUrl: dataUrl
+                };
+              }
+            } catch (_e) {}
+          })
+        );
+      }
+      return res.json({ success: true, imagesById });
+    } catch (err: any) {
+      return res.status(500).json({ error: 'Error hidratando soportes de pago' });
+    }
+  });
+
+  // Endpoint de limpieza exclusiva para pruebas QA (`rel-qa-stress-*`) o ADMIN explícito (protege inmutabilidad de vendedores)
+  app.delete("/api/cobros/relaciones/:id", authenticateToken, async (req: any, res: any) => {
+    try {
+      const relId = String(req.params.id || '').trim();
+      const isQaTestRecord = relId.startsWith('rel-qa-stress-');
+      const isAdmin = String(req.user?.role || '').toUpperCase() === 'ADMIN';
+      if (!isQaTestRecord && !isAdmin) {
+        return res.status(403).json({
+          error: 'Las relaciones enviadas son inmutables y no pueden ser eliminadas por perfiles de vendedor.'
+        });
+      }
+      const existing = relacionesMemoryStore.get(relId);
+      relacionesMemoryStore.delete(relId);
+
+      if (isQaTestRecord && existing?.pagos) {
+        for (const p of existing.pagos) {
+          if (p?.id && String(p.id).startsWith('pago-qa-stress-')) {
+            cobrosMemoryStore.delete(String(p.id));
+          }
+        }
+      }
+      await enqueueCobrosDiskFlush();
+
+      if (supabase) {
+        const folderGuess = buildSafeCobroVendorFolder(String(existing?.vendedor || req.query.vendedor || 'QA_STRESS'));
+        await supabase.storage.from(COBROS_BUCKET).remove([`relaciones/${folderGuess}/${relId}.json`]).catch(() => {});
+        if (isQaTestRecord && folderGuess.includes('QA_STRESS')) {
+          const [regFiles, sopFiles] = await Promise.all([
+            supabase.storage.from(COBROS_BUCKET).list(`registros/${folderGuess}`, { limit: 200 }),
+            supabase.storage.from(COBROS_BUCKET).list(`soportes/${folderGuess}`, { limit: 200 })
+          ]);
+          const regToRemove = (regFiles.data || []).map((f: any) => `registros/${folderGuess}/${f.name}`);
+          const sopToRemove = (sopFiles.data || []).map((f: any) => `soportes/${folderGuess}/${f.name}`);
+          if (regToRemove.length > 0) await supabase.storage.from(COBROS_BUCKET).remove(regToRemove).catch(() => {});
+          if (sopToRemove.length > 0) await supabase.storage.from(COBROS_BUCKET).remove(sopToRemove).catch(() => {});
+          for (const k of Array.from(cobrosMemoryStore.keys())) {
+            if (k.startsWith('pago-qa-stress-')) cobrosMemoryStore.delete(k);
+          }
+          await enqueueCobrosDiskFlush();
+        }
+      }
+      return res.json({ success: true, deletedId: relId });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Error eliminando registro' });
     }
   });
 

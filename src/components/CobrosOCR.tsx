@@ -8,19 +8,28 @@ import {
   Share2, ClipboardPaste, Smartphone, X, Cloud, CloudOff, Eye, ExternalLink, CreditCard,
   ZoomIn, ZoomOut
 } from 'lucide-react';
-import jsPDF from 'jspdf';
-import autoTable from 'jspdf-autotable';
 import { getAuthHeaders } from '../services/authService';
 import {
   validateReceiptFile,
   saveCobroToLocalDB,
   getAllCobrosFromLocalDB,
   deleteCobroFromLocalDB,
-  clearCobrosFromLocalDB,
   syncCobroToCloud,
   consumeSharedReceiptFromIDB,
-  CobroRecord
+  saveRelacionToLocalDB,
+  getAllRelacionesFromLocalDB,
+  syncRelacionToCloud,
+  fetchRelacionesFromCloud,
+  hydrateRelacionImagesFromCloud,
+  CobroRecord,
+  RelacionCobrosRecord
 } from '../utils/cobrosOfflineQueue';
+import {
+  MAX_LINEAS_RELACION,
+  SOPORTES_POR_HOJA,
+  chunkPagosIntoRelaciones20,
+  buildRelacionCobrosPdfDocument
+} from '../utils/relacionCobrosPdf';
 import {
   isBeneficiaryName,
   isBeneficiaryRif,
@@ -441,65 +450,155 @@ export const CobrosOCRInner: React.FC<CobrosOCRProps> = ({
     }
   }, []);
 
-  const [historialRelaciones, setHistorialRelaciones] = useState<any[]>(() => {
-    try {
-      const saved = localStorage.getItem('ocr_historial_relaciones');
-      if (!saved) return [];
-      const parsed = JSON.parse(saved);
-      if (!Array.isArray(parsed)) return [];
-      return parsed.filter(r => r && typeof r === 'object').map(r => ({
-        ...r,
-        pagos: Array.isArray(r.pagos) ? r.pagos : []
-      }));
-    } catch (e) {
-      console.warn("Error leyendo historial de relaciones:", e);
-      return [];
-    }
-  });
+  const vendorHistoryStorageKey = useMemo(() => {
+    const cleanV = String(currentVendedor || 'DEFAULT')
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toUpperCase()
+      .replace(/[^A-Z0-9]/g, '_');
+    return `ocr_historial_relaciones_${cleanV}`;
+  }, [currentVendedor]);
 
-  // Guardar en localStorage de forma segura (sin exceder cuota de 5MB)
+  const mergeRelacionesUnicas = (lists: any[][]): RelacionCobrosRecord[] => {
+    const byId = new Map<string, RelacionCobrosRecord>();
+    for (const list of lists) {
+      if (!Array.isArray(list)) continue;
+      for (const rel of list) {
+        if (!rel || typeof rel !== 'object' || !rel.id) continue;
+        const pagos = Array.isArray(rel.pagos) ? rel.pagos : [];
+        const prev = byId.get(rel.id);
+        if (!prev) {
+          byId.set(rel.id, {
+            ...rel,
+            pagos,
+            cantidadPagos: rel.cantidadPagos || pagos.length,
+            montoTotal: parseSafeNumber(rel.montoTotal, 0) || sumMoneyCents(pagos.map((p: any) => p.monto)),
+          });
+        } else {
+          // Conservar imágenes locales de IndexedDB si el registro de nube viene ligero
+          const mergedPagos = (pagos.length >= (prev.pagos || []).length ? pagos : prev.pagos).map((p: any, idx: number) => {
+            const matchPrev = (prev.pagos || []).find((pp: any) => pp?.id === p?.id) || prev.pagos?.[idx];
+            return {
+              ...matchPrev,
+              ...p,
+              image: p?.image || matchPrev?.image,
+              fileDataUrl: p?.fileDataUrl || matchPrev?.fileDataUrl,
+              comprobante_url: p?.comprobante_url || matchPrev?.comprobante_url,
+            };
+          });
+          byId.set(rel.id, {
+            ...prev,
+            ...rel,
+            syncStatus: prev.syncStatus === 'synced' || rel.syncStatus === 'synced' ? 'synced' : (rel.syncStatus || 'pending'),
+            pagos: mergedPagos,
+          });
+        }
+      }
+    }
+    return Array.from(byId.values()).sort((a, b) => String(b.fecha || '').localeCompare(String(a.fecha || '')));
+  };
+
+  const readLocalHistorialSnapshot = (storageKey: string, vendorName: string): any[] => {
+    const out: any[] = [];
+    for (const k of [storageKey, 'ocr_historial_relaciones']) {
+      try {
+        const raw = localStorage.getItem(k);
+        if (!raw) continue;
+        const parsed = JSON.parse(raw);
+        if (!Array.isArray(parsed)) continue;
+        for (const r of parsed) {
+          if (!r || typeof r !== 'object') continue;
+          if (k === 'ocr_historial_relaciones' && vendorName && vendorName !== 'ADMIN' && r.vendedor) {
+            const rk = String(r.vendedor).normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]/g, '');
+            const vk = String(vendorName).normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]/g, '');
+            if (rk && vk && !rk.includes(vk) && !vk.includes(rk)) continue;
+          }
+          out.push({ ...r, pagos: Array.isArray(r.pagos) ? r.pagos : [] });
+        }
+      } catch {}
+    }
+    return out;
+  };
+
+  const [historialRelaciones, setHistorialRelaciones] = useState<RelacionCobrosRecord[]>(() =>
+    mergeRelacionesUnicas([readLocalHistorialSnapshot(vendorHistoryStorageKey, currentVendedor)])
+  );
+
+  // Hidratación permanente en 3 capas (localStorage + IndexedDB + Nube Supabase Storage) sin sobrescribir jamás con arreglos vacíos
+  useEffect(() => {
+    let active = true;
+    const hydrateHistorial = async () => {
+      const localSnap = readLocalHistorialSnapshot(vendorHistoryStorageKey, currentVendedor);
+      const idbRels = await getAllRelacionesFromLocalDB(currentVendedor);
+      if (active && (localSnap.length > 0 || idbRels.length > 0)) {
+        setHistorialRelaciones((prev) => mergeRelacionesUnicas([prev, localSnap, idbRels]));
+      }
+
+      // Sincronizar en segundo plano cualquier relación pendiente guardada en modo Offline
+      const pendingRels = idbRels.filter((r) => r.syncStatus === 'pending' || r.syncStatus === 'error');
+      for (const pend of pendingRels) {
+        await syncRelacionToCloud(pend, getAuthHeaders());
+      }
+
+      const cloudRels = await fetchRelacionesFromCloud(
+        currentVendedor === 'ADMIN' ? undefined : currentVendedor,
+        getAuthHeaders()
+      );
+      if (!active) return;
+      if (cloudRels.length > 0) {
+        for (const cr of cloudRels) {
+          await saveRelacionToLocalDB(cr);
+        }
+        setHistorialRelaciones((prev) => mergeRelacionesUnicas([prev, idbRels, cloudRels]));
+      }
+    };
+
+    hydrateHistorial();
+    return () => {
+      active = false;
+    };
+  }, [currentVendedor, vendorHistoryStorageKey]);
+
+  // Guardar relación activa en localStorage de forma segura (sin exceder cuota de 5MB)
   useEffect(() => {
     try {
       const safeForLocalStorage = pagosConsolidados.map(p => ({
         ...p,
-        fileDataUrl: p.fileMimeType === 'application/pdf' ? undefined : p.fileDataUrl
+        image: p.comprobante_url ? undefined : (p.image && p.image.length > 35000 ? undefined : p.image),
+        fileDataUrl: undefined
       }));
       localStorage.setItem('ocr_pagos_consolidados', JSON.stringify(safeForLocalStorage));
     } catch (e) {
-      console.warn("Cuota de localStorage excedida, guardando versión ligera sin imágenes pesadas:", e);
       try {
         const lightweight = pagosConsolidados.map(p => ({
           ...p,
-          image: p.image && p.image.length > 20000 ? undefined : p.image,
+          image: undefined,
           fileDataUrl: undefined
         }));
         localStorage.setItem('ocr_pagos_consolidados', JSON.stringify(lightweight));
-      } catch (err) {
-        console.error("Fallo al guardar en localStorage:", err);
-      }
+      } catch {}
     }
   }, [pagosConsolidados]);
 
+  // Guardar índice ligero del Historial en localStorage (las imágenes completas viven seguras en IndexedDB + Supabase Storage)
   useEffect(() => {
+    if (historialRelaciones.length === 0) return;
     try {
-      localStorage.setItem('ocr_historial_relaciones', JSON.stringify(historialRelaciones));
-    } catch (e) {
-      console.warn("Cuota de localStorage excedida en historial:", e);
-      try {
-        const lightweight = historialRelaciones.map(rel => ({
-          ...rel,
-          pagos: (rel.pagos || []).map((p: any) => ({
-            ...p,
-            image: undefined,
-            fileDataUrl: undefined
-          }))
-        }));
-        localStorage.setItem('ocr_historial_relaciones', JSON.stringify(lightweight));
-      } catch (err) {
-        console.error("Fallo al guardar historial:", err);
-      }
+      const lightweight = historialRelaciones.slice(0, 150).map(rel => ({
+        ...rel,
+        pagos: (rel.pagos || []).map((p: any) => ({
+          ...p,
+          image: undefined,
+          fileDataUrl: undefined
+        }))
+      }));
+      const serialized = JSON.stringify(lightweight);
+      localStorage.setItem(vendorHistoryStorageKey, serialized);
+      localStorage.setItem('ocr_historial_relaciones', serialized);
+    } catch (err) {
+      console.warn("Aviso guardando índice ligero de historial en localStorage (respaldo activo en IndexedDB/Nube):", err);
     }
-  }, [historialRelaciones]);
+  }, [historialRelaciones, vendorHistoryStorageKey]);
 
   // Consulta y aplica la Tasa Oficial (BCV) histórica exacta para la fecha del comprobante
   const aplicarTasaBcvPorFecha = async (fechaInput: string): Promise<number> => {
@@ -666,8 +765,12 @@ export const CobrosOCRInner: React.FC<CobrosOCRProps> = ({
 
   // Fase 1 y 3: Validación estricta de formato/tamaño (máx. 10 MB), prepareImageForGemini (<= 2048px, calidad 0.92), vista previa inmediata y retroalimentación Toast
   const handleImageInput = async (file: File, fromWhatsApp = false) => {
-    if (pagosConsolidados.length >= 60) {
-      notifyUser('error', 'Has alcanzado el límite de 60 pagos en la relación. Por favor exporta en PDF para archivar.', 6000);
+    if (pagosConsolidados.length >= MAX_LINEAS_RELACION) {
+      notifyUser(
+        'error',
+        `Has alcanzado las ${MAX_LINEAS_RELACION} líneas máximas por relación (1 hoja de relación + 2 hojas de ${SOPORTES_POR_HOJA} soportes). Presiona "Archivar Relación" para guardarla en el Historial e iniciar la siguiente.`,
+        7000
+      );
       return;
     }
 
@@ -1374,6 +1477,14 @@ export const CobrosOCRInner: React.FC<CobrosOCRProps> = ({
 
   // Fase 3: Consolidar, guardar en Cola Offline (IndexedDB) y subir comprobante a Supabase Storage
   const handleSave = async () => {
+    if (pagosConsolidados.length >= MAX_LINEAS_RELACION) {
+      notifyUser(
+        'error',
+        `La relación actual ya tiene las ${MAX_LINEAS_RELACION} líneas máximas permitidas. Presiona "Archivar Relación" para iniciar un nuevo lote de ${MAX_LINEAS_RELACION} cobros.`,
+        6500
+      );
+      return;
+    }
     const cleanRef = referencia.trim();
     if (!cleanRef) {
       setMissingFields((prev) => ({ ...prev, referencia: true }));
@@ -1514,232 +1625,154 @@ export const CobrosOCRInner: React.FC<CobrosOCRProps> = ({
     setTimeout(() => setAlertMsg(null), 2500);
   };
 
-  // Generar PDF de la relación actual
-  const generarRelacionPDF = () => {
+  // Generar PDF oficial de la relación actual (1 hoja de hasta 20 líneas + hasta 2 hojas de 10 soportes c/u)
+  const generarRelacionPDF = async () => {
     if (pagosConsolidados.length === 0) {
       setAlertMsg({ type: 'error', text: 'No hay pagos cargados para exportar en PDF.' });
       return;
     }
 
-    setAlertMsg({ type: 'info', text: 'Generando documento PDF de la relación...' });
+    setAlertMsg({ type: 'info', text: 'Preparando documento PDF (1 hoja de relación + soportes 10 por hoja)...' });
     try {
-      const doc = new jsPDF('landscape');
-      const totalMonto = sumMoneyCents(pagosConsolidados.map((curr) => curr.monto));
-      const totalUSD = sumMoneyCents(
-        pagosConsolidados.map((curr) => {
-          const t = parseSafeNumber(curr.tasa, { fallback: 0, allowThreeDecimals: true });
-          const m = parseSafeNumber(curr.monto, 0);
-          return t > 0 ? m / t : 0;
-        })
-      );
-
-      // Encabezado
-      doc.setFontSize(14);
-      doc.setTextColor(211, 47, 47);
-      doc.text('DISTRIBUIDORA CODIZULCA - RELACIÓN DE COBROS', 14, 15);
-
-      doc.setFontSize(9);
-      doc.setTextColor(60, 60, 60);
-      doc.text(`Vendedor: ${currentVendedor}  |  Ruta: ${ruta}  |  Fecha: ${new Date().toLocaleDateString('es-VE')}`, 14, 21);
-      doc.text(`Total Pagos: ${pagosConsolidados.length}  |  Total Bs: ${new Intl.NumberFormat('es-VE', { minimumFractionDigits: 2 }).format(totalMonto)}  |  Total USD: $${totalUSD.toFixed(2)}`, 14, 26);
-
-      // Tabla de Pagos
-      const tableData = pagosConsolidados.map(p => {
-        const m = parseSafeNumber(p.monto, 0);
-        const t = parseSafeNumber(p.tasa, { fallback: 0, allowThreeDecimals: true });
-        const usd = t > 0 ? (m / t).toFixed(2) : '0.00';
-        return [
-          p.codigo_cliente || 'N/A',
-          p.nombre_cliente || 'Sin nombre',
-          p.factura || 'N/A',
-          p.banco || 'N/A',
-          new Intl.NumberFormat('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(m),
-          p.referencia || 'N/A',
-          p.fecha_pago || 'N/A',
-          p.titular || 'N/A',
-          p.rif || '',
-          t > 0 ? t.toFixed(2) : 'N/A',
-          `$${usd}`
-        ];
-      });
-
-      tableData.push([
-        'TOTAL',
-        `${pagosConsolidados.length} pagos`,
-        '',
-        '',
-        new Intl.NumberFormat('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(totalMonto),
-        '',
-        '',
-        '',
-        '',
-        '',
-        `$${totalUSD.toFixed(2)}`
-      ]);
-
-      autoTable(doc, {
-        startY: 30,
-        head: [['C.C', 'Cliente', 'Factura', 'Banco', 'Monto (Bs.)', 'Referencia', 'Fecha', 'Titular', 'RIF/CI', 'Tasa', 'USD ($)']],
-        body: tableData,
-        headStyles: { fillColor: [211, 47, 47] },
-        styles: { fontSize: 8 },
-        didParseCell: (data) => {
-          if (data.section === 'body' && data.row.index === tableData.length - 1) {
-            data.cell.styles.fillColor = [240, 240, 240];
-            data.cell.styles.fontStyle = 'bold';
-          }
-        },
-        theme: 'grid'
-      });
-
-      // Anexos de Comprobantes (hasta 10 por página)
-      let imageCount = 0;
-      pagosConsolidados.forEach((p, index) => {
-        if (p.image) {
-          if (imageCount % 10 === 0) {
-            doc.addPage();
-            doc.setFontSize(11);
-            doc.setTextColor(211, 47, 47);
-            doc.text('SOPORTES DE PAGO ADJUNTOS', 14, 12);
-          }
-
-          const localIndex = imageCount % 10;
-          const col = localIndex % 5;
-          const row = Math.floor(localIndex / 5);
-          const x = 14 + (col * 55);
-          const y = 18 + (row * 90);
-
-          doc.setFontSize(8);
-          doc.setTextColor(0, 0, 0);
-          doc.text(`Ref: ${p.referencia || 'N/A'}`, x, y);
-          doc.text(`Cli: ${(p.nombre_cliente || '').slice(0, 15)}`, x, y + 4);
-
-          try {
-            doc.addImage(p.image, 'JPEG', x, y + 6, 48, 75, undefined, 'FAST');
-          } catch (imgErr) {
-            doc.setFontSize(7);
-            doc.setTextColor(150, 150, 150);
-            doc.text('Error al incrustar imagen', x, y + 20);
-          }
-
-          imageCount++;
-        }
-      });
-
+      const batches = chunkPagosIntoRelaciones20(pagosConsolidados, MAX_LINEAS_RELACION);
       const dateStr = new Date().toISOString().split('T')[0];
-      doc.save(`Relacion_Cobros_${currentVendedor.replace(/\s+/g, '_')}_${dateStr}.pdf`);
-      setAlertMsg({ type: 'success', text: '¡PDF exportado con éxito!' });
-      setTimeout(() => setAlertMsg(null), 3000);
+
+      for (let bIdx = 0; bIdx < batches.length; bIdx++) {
+        const hydratedBatch = await hydrateRelacionImagesFromCloud(batches[bIdx] as CobroRecord[], getAuthHeaders());
+        const built = buildRelacionCobrosPdfDocument({
+          vendedor: currentVendedor,
+          ruta,
+          fechaIso: new Date().toISOString(),
+          pagos: hydratedBatch,
+          esHistorial: false,
+        });
+        const suffix = batches.length > 1 ? `_Parte_${bIdx + 1}` : '';
+        built.doc.save(`Relacion_Cobros_${currentVendedor.replace(/\s+/g, '_')}_${dateStr}${suffix}.pdf`);
+      }
+
+      setAlertMsg({
+        type: 'success',
+        text: `¡PDF exportado con éxito (${Math.min(pagosConsolidados.length, MAX_LINEAS_RELACION)} líneas en 1 hoja + ${SOPORTES_POR_HOJA} soportes por hoja)!`,
+      });
+      setTimeout(() => setAlertMsg(null), 3500);
     } catch (err: any) {
-      console.error("Error al generar PDF:", err);
+      console.error('Error al generar PDF:', err);
       setAlertMsg({ type: 'error', text: 'Error al generar el documento PDF.' });
     }
   };
 
-  // Generar PDF desde un registro del Historial
-  const generarPDFDesdeHistorial = (rel: any) => {
-    setAlertMsg({ type: 'info', text: 'Generando PDF de la relación archivada...' });
+  // Generar PDF completo desde cualquier registro del Historial (incluyendo sus 2 hojas de 10 soportes hidratadas desde IndexedDB / Nube)
+  const generarPDFDesdeHistorial = async (rel: any) => {
+    setAlertMsg({ type: 'info', text: 'Generando PDF completo de la relación archivada con sus soportes...' });
     try {
-      const doc = new jsPDF('landscape');
-      const pagos = Array.isArray(rel.pagos) ? rel.pagos : [];
-      const parsedRelTotal = parseSafeNumber(rel.montoTotal, 0);
-      const totalMonto = parsedRelTotal > 0 ? parsedRelTotal : sumMoneyCents(pagos.map((curr: any) => curr.monto));
-      const totalUSD = sumMoneyCents(
-        pagos.map((curr: any) => {
-          const t = parseSafeNumber(curr.tasa, { fallback: 0, allowThreeDecimals: true });
-          const m = parseSafeNumber(curr.monto, 0);
-          return t > 0 ? m / t : 0;
-        })
-      );
+      const rawPagos: CobroRecord[] = Array.isArray(rel.pagos) ? rel.pagos : [];
+      const hydratedPagos = await hydrateRelacionImagesFromCloud(rawPagos, getAuthHeaders());
+      const batches = chunkPagosIntoRelaciones20(hydratedPagos, MAX_LINEAS_RELACION);
+      const relDateObj = rel.fecha ? new Date(rel.fecha) : new Date();
+      const dateStr = (!isNaN(relDateObj.getTime()) ? relDateObj : new Date()).toISOString().split('T')[0];
+      const vendorLabel = String(rel.vendedor || currentVendedor || 'VENDEDOR');
 
-      doc.setFontSize(14);
-      doc.setTextColor(211, 47, 47);
-      doc.text('DISTRIBUIDORA CODIZULCA - HISTORIAL DE RELACIÓN', 14, 15);
-
-      doc.setFontSize(9);
-      doc.setTextColor(60, 60, 60);
-      doc.text(`Vendedor: ${rel.vendedor || currentVendedor}  |  Fecha: ${new Date(rel.fecha).toLocaleDateString('es-VE')} ${new Date(rel.fecha).toLocaleTimeString('es-VE')}`, 14, 21);
-      doc.text(`Total Pagos: ${pagos.length}  |  Total Bs: ${new Intl.NumberFormat('es-VE', { minimumFractionDigits: 2 }).format(totalMonto)}  |  Total USD: $${totalUSD.toFixed(2)}`, 14, 26);
-
-      const tableData = pagos.map((p: any) => {
-        const m = parseSafeNumber(p.monto, 0);
-        const t = parseSafeNumber(p.tasa, { fallback: 0, allowThreeDecimals: true });
-        const usd = t > 0 ? (m / t).toFixed(2) : '0.00';
-        return [
-          p.codigo_cliente || 'N/A',
-          p.nombre_cliente || 'Sin nombre',
-          p.factura || 'N/A',
-          p.banco || 'N/A',
-          new Intl.NumberFormat('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(m),
-          p.referencia || 'N/A',
-          p.fecha_pago || 'N/A',
-          p.titular || 'N/A',
-          p.rif || '',
-          t > 0 ? t.toFixed(2) : 'N/A',
-          `$${usd}`
-        ];
-      });
-
-      if (pagos.length > 0) {
-        tableData.push([
-          'TOTAL',
-          `${pagos.length} pagos`,
-          '',
-          '',
-          new Intl.NumberFormat('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(totalMonto),
-          '',
-          '',
-          '',
-          '',
-          '',
-          `$${totalUSD.toFixed(2)}`
-        ]);
+      for (let bIdx = 0; bIdx < Math.max(1, batches.length); bIdx++) {
+        const slice = batches[bIdx] || [];
+        const built = buildRelacionCobrosPdfDocument({
+          vendedor: vendorLabel,
+          ruta: rel.ruta || ruta || 'Ruta Comercial',
+          fechaIso: rel.fecha,
+          pagos: slice,
+          esHistorial: true,
+          relacionId: rel.id,
+        });
+        const suffix = batches.length > 1 ? `_Parte_${bIdx + 1}` : '';
+        built.doc.save(`Relacion_Historica_${vendorLabel.replace(/\s+/g, '_')}_${dateStr}${suffix}.pdf`);
       }
 
-      autoTable(doc, {
-        startY: 30,
-        head: [['C.C', 'Cliente', 'Factura', 'Banco', 'Monto (Bs.)', 'Referencia', 'Fecha', 'Titular', 'RIF/CI', 'Tasa', 'USD ($)']],
-        body: tableData,
-        headStyles: { fillColor: [211, 47, 47] },
-        styles: { fontSize: 8 },
-        didParseCell: (data) => {
-          if (data.section === 'body' && pagos.length > 0 && data.row.index === tableData.length - 1) {
-            data.cell.styles.fillColor = [240, 240, 240];
-            data.cell.styles.fontStyle = 'bold';
-          }
-        },
-        theme: 'grid'
-      });
-
-      const dateStr = new Date(rel.fecha).toISOString().split('T')[0];
-      doc.save(`Relacion_Historica_${(rel.vendedor || currentVendedor).replace(/\s+/g, '_')}_${dateStr}.pdf`);
-      setAlertMsg({ type: 'success', text: '¡PDF histórico exportado con éxito!' });
-      setTimeout(() => setAlertMsg(null), 3000);
+      setAlertMsg({ type: 'success', text: '¡PDF histórico con relación y soportes exportado con éxito!' });
+      setTimeout(() => setAlertMsg(null), 3500);
     } catch (err: any) {
-      console.error("Error generando PDF histórico:", err);
+      console.error('Error generando PDF histórico:', err);
       setAlertMsg({ type: 'error', text: 'Error al exportar el PDF del historial.' });
     }
   };
 
-  // Enviar a Cuentas por Cobrar (Archivar en Historial)
-  const handleEnviarCuentasPorCobrar = () => {
-    if (pagosConsolidados.length === 0) return;
+  // Enviar a Cuentas por Cobrar (Archivar permanentemente en Historial: IndexedDB + Supabase Storage + localStorage)
+  const handleEnviarCuentasPorCobrar = async () => {
+    if (pagosConsolidados.length === 0 || isProcessing) return;
 
-    const totalMonto = sumMoneyCents(pagosConsolidados.map((curr) => curr.monto));
-    const nuevaRelacion = {
-      id: `rel-${Date.now()}`,
-      fecha: new Date().toISOString(),
-      vendedor: currentVendedor,
-      cantidadPagos: pagosConsolidados.length,
-      montoTotal: totalMonto,
-      pagos: [...pagosConsolidados]
-    };
+    setIsProcessing(true);
+    setProcessingLabel('Respaldando relación en el Historial y Nube...');
+    try {
+      const authHeaders = getAuthHeaders();
 
-    setHistorialRelaciones(prev => [nuevaRelacion, ...prev]);
-    setPagosConsolidados([]);
-    clearCobrosFromLocalDB();
-    setAlertMsg({ type: 'success', text: '¡Relación enviada y archivada en el Historial con éxito!' });
-    setTimeout(() => setAlertMsg(null), 3500);
+      // 1. Asegurar que cualquier cobro pendiente suba primero su soporte a Supabase Storage para fijar comprobante_url
+      const syncedDraftList: CobroRecord[] = [];
+      for (const item of pagosConsolidados) {
+        if (item.syncStatus !== 'synced' || !item.comprobante_url) {
+          const syncRes = await syncCobroToCloud(item as CobroRecord, authHeaders);
+          if (syncRes.success) {
+            syncedDraftList.push({
+              ...(item as CobroRecord),
+              comprobante_url: syncRes.comprobante_url || item.comprobante_url,
+              syncStatus: 'synced',
+              syncedAt: syncRes.syncedAt,
+            });
+            continue;
+          }
+        }
+        syncedDraftList.push(item as CobroRecord);
+      }
+
+      // 2. Dividir en relaciones exactas de máximo 20 líneas cada una
+      const chunks20 = chunkPagosIntoRelaciones20(syncedDraftList, MAX_LINEAS_RELACION);
+      const createdRelations: RelacionCobrosRecord[] = [];
+      const baseTs = Date.now();
+
+      for (let idx = 0; idx < chunks20.length; idx++) {
+        const slice = chunks20[idx];
+        const totalMonto = sumMoneyCents(slice.map((curr) => curr.monto));
+        const relObj: RelacionCobrosRecord = {
+          id: `rel-${baseTs}${chunks20.length > 1 ? `-p${idx + 1}` : ''}-${Math.random().toString(36).slice(2, 6)}`,
+          fecha: new Date(baseTs + idx).toISOString(),
+          vendedor: currentVendedor,
+          ruta: ruta || 'Ruta Comercial',
+          cantidadPagos: slice.length,
+          montoTotal: totalMonto,
+          pagos: [...slice],
+          syncStatus: 'pending',
+        };
+
+        // Guardar primero en IndexedDB (respaldo local de alta capacidad con imágenes incluidas)
+        await saveRelacionToLocalDB(relObj);
+
+        // Respaldar en Supabase Storage (`comprobantes-cobros/relaciones/...`) y servidor
+        const cloudSync = await syncRelacionToCloud(relObj, authHeaders);
+        createdRelations.push(cloudSync.relacion || relObj);
+      }
+
+      // 3. Incorporar al Historial sin borrar jamás relaciones previas
+      setHistorialRelaciones((prev) => mergeRelacionesUnicas([createdRelations, prev]));
+
+      // 4. Limpiar únicamente los pagos recién archivados de la cola activa
+      for (const item of syncedDraftList) {
+        if (item?.id) {
+          await deleteCobroFromLocalDB(item.id);
+        }
+      }
+      setPagosConsolidados([]);
+
+      const allCloudOk = createdRelations.every((r) => r.syncStatus === 'synced');
+      notifyUser(
+        'success',
+        allCloudOk
+          ? `¡${createdRelations.length === 1 ? 'Relación archivada y respaldada' : `${createdRelations.length} relaciones de máx. 20 líneas archivadas y respaldadas`} permanentemente en el Historial y en la Nube!`
+          : '¡Relación archivada en el Historial local (IndexedDB)! Se respaldará en la nube automáticamente al recuperar conexión.',
+        5500
+      );
+    } catch (err: any) {
+      console.error('Error archivando relación:', err);
+      notifyUser('error', err?.message || 'Error al archivar la relación en el historial.', 5500);
+    } finally {
+      setIsProcessing(false);
+    }
   };
 
   return (
@@ -2596,7 +2629,7 @@ export const CobrosOCRInner: React.FC<CobrosOCRProps> = ({
                   </button>
                 )}
                 <span className="text-xs font-bold text-emerald-400 bg-emerald-950/40 px-2.5 py-1.5 rounded-lg border border-emerald-900/60 font-mono">
-                  {pagosConsolidados.length} {pagosConsolidados.length === 1 ? 'pago' : 'pagos'}
+                  {pagosConsolidados.length} / {MAX_LINEAS_RELACION} pagos
                 </span>
               </div>
             </div>
@@ -2793,11 +2826,17 @@ export const CobrosOCRInner: React.FC<CobrosOCRProps> = ({
                           <CheckCircle className="w-5 h-5 text-emerald-400" />
                         </div>
                         <div>
-                          <h3 className="text-sm font-bold text-white mb-0.5 tracking-wide">
-                            Relación {new Date(rel.fecha).toLocaleDateString('es-VE')}
-                          </h3>
+                          <div className="flex flex-wrap items-center gap-2 mb-0.5">
+                            <h3 className="text-sm font-bold text-white tracking-wide">
+                              Relación {new Date(rel.fecha).toLocaleDateString('es-VE')}
+                            </h3>
+                            <span className="text-[10px] font-sans font-bold px-2 py-0.5 rounded-full bg-emerald-950/50 text-emerald-400 border border-emerald-800/60 inline-flex items-center gap-1">
+                              <Cloud className="w-3 h-3" />
+                              {rel.reconstructed ? 'Recuperada de Nube' : 'Respaldada Permanente'}
+                            </span>
+                          </div>
                           <p className="text-[11px] text-neutral-400 font-mono">
-                            {new Date(rel.fecha).toLocaleTimeString('es-VE')} &bull; Vendedor: {rel.vendedor || currentVendedor}
+                            {new Date(rel.fecha).toLocaleTimeString('es-VE')} &bull; Vendedor: {rel.vendedor || currentVendedor} &bull; Formato: 1 Hoja Relación + {Math.max(1, Math.ceil(pagos.length / SOPORTES_POR_HOJA))} {Math.ceil(pagos.length / SOPORTES_POR_HOJA) === 1 ? 'Hoja' : 'Hojas'} Soportes
                           </p>
                         </div>
                       </div>
@@ -2839,15 +2878,18 @@ export const CobrosOCRInner: React.FC<CobrosOCRProps> = ({
                         <table className="w-full text-left border-collapse">
                           <thead>
                             <tr className="border-b border-neutral-800 text-[10px] font-sans text-neutral-500 uppercase tracking-wider">
+                              <th className="pb-2 font-bold">#</th>
                               <th className="pb-2 font-bold">Cliente</th>
                               <th className="pb-2 font-bold text-center">Banco</th>
                               <th className="pb-2 font-bold text-center">Referencia</th>
                               <th className="pb-2 font-bold text-right">Monto (Bs.)</th>
+                              <th className="pb-2 font-bold text-right">Soporte</th>
                             </tr>
                           </thead>
                           <tbody className="text-xs font-mono text-neutral-300">
                             {pagos.map((p: any, idx: number) => (
                               <tr key={idx} className="border-b border-neutral-800/40 last:border-0 hover:bg-neutral-900/30 transition-colors">
+                                <td className="py-2.5 pr-2 text-neutral-500">{idx + 1}</td>
                                 <td className="py-2.5 font-sans">
                                   <div className="font-bold text-white">{p.nombre_cliente || p.codigo_cliente}</div>
                                   <div className="text-[10px] text-neutral-500">
@@ -2858,6 +2900,21 @@ export const CobrosOCRInner: React.FC<CobrosOCRProps> = ({
                                 <td className="py-2.5 text-center text-neutral-400">{p.referencia}</td>
                                 <td className="py-2.5 text-right font-bold text-emerald-400">
                                   Bs. {new Intl.NumberFormat('es-VE', { minimumFractionDigits: 2 }).format(Number(p.monto) || 0)}
+                                </td>
+                                <td className="py-2.5 text-right">
+                                  {(p.comprobante_url || p.image || p.fileDataUrl) && (
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setModalZoom(1);
+                                        setSelectedReceiptModal(p);
+                                      }}
+                                      className="text-emerald-400 hover:text-emerald-300 bg-emerald-950/40 border border-emerald-800/60 px-2 py-0.5 rounded text-[10px] font-sans font-bold inline-flex items-center gap-1 cursor-pointer"
+                                    >
+                                      <Eye className="w-3 h-3" />
+                                      <span>Ver</span>
+                                    </button>
+                                  )}
                                 </td>
                               </tr>
                             ))}
