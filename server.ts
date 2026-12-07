@@ -560,8 +560,8 @@ async function startServer() {
       if (isOriginAllowed(requestOrigin)) {
         res.header('Access-Control-Allow-Origin', requestOrigin);
         res.header('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS, PATCH');
-        res.header('Access-Control-Allow-Headers', 'Origin, X-Requested-With, Content-Type, Accept, Authorization, Cache-Control, Pragma, X-Idempotency-Key, X-Sync-Token, X-Active-Sucursal');
-        res.header('Access-Control-Expose-Headers', 'X-Last-Sync, X-Last-Sync-Caracas, X-Sync-Source, X-Sync-Degraded, X-Sync-Cooldown-Remaining');
+        res.header('Access-Control-Allow-Headers', 'Origin, X-Requested-With, Content-Type, Accept, Authorization, Cache-Control, Pragma, X-Idempotency-Key, X-Sync-Token, X-Trade-Sync-Key, X-Active-Sucursal');
+        res.header('Access-Control-Expose-Headers', 'X-Last-Sync, X-Last-Sync-Caracas, X-Sync-Source, X-Sync-Degraded, X-Sync-Cooldown-Remaining, X-Trade-Bridge');
       } else if (req.method === 'OPTIONS') {
         return res.status(403).json({ success: false, error: 'Origen CORS no autorizado.' });
       }
@@ -583,10 +583,12 @@ async function startServer() {
     degraded: boolean;
     trackedSellers: number;
   }) | null = null;
+  let getTradeSyncHealthSummary: (() => Record<string, any>) | null = null;
 
   // Health check con observabilidad de versión desplegada en Render (cero secretos)
   app.get("/api/health", (_req, res) => {
     const syncSummary = getHealthSyncSummary ? getHealthSyncSummary() : null;
+    const tradeSyncSummary = getTradeSyncHealthSummary ? getTradeSyncHealthSummary() : null;
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
     res.setHeader('X-App-Commit', APP_DEPLOY_COMMIT);
     res.json({
@@ -595,7 +597,8 @@ async function startServer() {
       branch: APP_DEPLOY_BRANCH,
       startedAt: SERVER_STARTED_AT_ISO,
       uptimeSeconds: Math.round(process.uptime()),
-      sync: syncSummary
+      sync: syncSummary,
+      tradeSync: tradeSyncSummary
     });
   });
 
@@ -1019,14 +1022,92 @@ async function startServer() {
     });
   }
 
-  // Almacén en memoria de respaldo (modo offline/QA) + estructuras de idempotencia y serialización
+  // Almacén en memoria de respaldo (modo offline/QA) + estructuras de idempotencia, caché de lectura y outbox de reintentos Trade Marketing
   const degustacionesMemoryStore = new Map<string, any>();
+  const degustacionesReadCache = new Map<string, { data: any[]; expiresAt: number }>();
+  const DEGUSTACIONES_READ_CACHE_TTL_MS = 15_000;
+  const invalidateDegustacionesReadCache = () => {
+    degustacionesReadCache.clear();
+  };
   const inFlightDegustacionCreates = new Map<string, Promise<{ record: any; sync: any }>>();
   const completedDegustacionIdempotency = new Map<string, { record: any; sync: any; expiresAt: number }>();
   const DEGUSTACION_IDEMPOTENCY_TTL_MS = 10 * 60 * 1000;
   const surveyUpsertLocks = new Map<string, Promise<any>>();
   let tradeJsonWriteQueue: Promise<void> = Promise.resolve();
-  let inFlightFullTradeSync: Promise<{ total: number; synced: number; timestamp: string }> | null = null;
+  let inFlightFullTradeSync: Promise<{
+    total: number;
+    synced: number;
+    failed: number;
+    queuedForRetry: number;
+    channels: {
+      webhook: { attempted: number; ok: number };
+      uterioSurveys: { attempted: number; ok: number };
+      supabaseSurveys: { attempted: number; ok: number };
+      googleScript: { attempted: number; ok: number };
+    };
+    timestamp: string;
+  }> | null = null;
+
+  type TradeSyncOutboxEntry = {
+    record: any;
+    attempts: number;
+    maxAttempts: number;
+    nextRetryAt: number;
+    pendingChannels: string[];
+    lastAttemptAt: string;
+    lastError?: string;
+  };
+  const tradeSyncOutbox = new Map<string, TradeSyncOutboxEntry>();
+  const tradeSyncTelemetry = {
+    totalDelivered: 0,
+    totalQueuedForRetry: 0,
+    totalRetriesSucceeded: 0,
+    totalRetriesExhausted: 0,
+    lastDeliveredAt: null as string | null,
+    lastBatchSync: null as Record<string, any> | null
+  };
+
+  // Puente autorizado exclusivo para el programa hermano de Trade Marketing (https://trade-marketing-qi6j.onrender.com)
+  const TRADE_MARKETING_BRIDGE_ORIGINS = new Set<string>([
+    'https://trade-marketing-qi6j.onrender.com',
+    ...String(process.env.TRADE_MARKETING_TRUSTED_ORIGINS || '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean)
+  ]);
+
+  function timingSafeTokenMatch(provided: string, expected: string): boolean {
+    if (!provided || !expected) return false;
+    const a = Buffer.from(provided, 'utf8');
+    const b = Buffer.from(expected, 'utf8');
+    if (a.length !== b.length) return false;
+    return crypto.timingSafeEqual(a, b);
+  }
+
+  function isAuthorizedTradeBridgeRequest(req: any): boolean {
+    // Si el cliente envió Authorization, debe validarse por el flujo JWT estándar (nunca puentear tokens inválidos)
+    if (req.headers?.authorization) return false;
+
+    const providedSyncToken = String(
+      req.headers?.['x-sync-token'] || req.headers?.['x-trade-sync-key'] || ''
+    ).trim();
+    const expectedSyncToken = String(process.env.SYNC_SECRET_TOKEN || '').trim();
+    const expectedTradeKey = String(process.env.TRADE_MARKETING_API_KEY || '').trim();
+    if (
+      providedSyncToken &&
+      (timingSafeTokenMatch(providedSyncToken, expectedSyncToken) ||
+        timingSafeTokenMatch(providedSyncToken, expectedTradeKey))
+    ) {
+      return true;
+    }
+
+    const requestOrigin = typeof req.headers?.origin === 'string' ? req.headers.origin.trim() : '';
+    if (requestOrigin && TRADE_MARKETING_BRIDGE_ORIGINS.has(requestOrigin)) {
+      return true;
+    }
+
+    return false;
+  }
 
   function withTimeout<T>(promise: Promise<T>, timeoutMs: number, fallback: T): Promise<T> {
     let timer: any;
@@ -1073,8 +1154,17 @@ async function startServer() {
 
   async function loadAllMergedDegustaciones(
     scopeSucursal: Sucursal,
-    actor?: { username: string; role: string; vendorId: string }
+    actor?: { username: string; role: string; vendorId: string },
+    options?: { bypassCache?: boolean }
   ): Promise<any[]> {
+    const cacheKey = `${scopeSucursal}::${actor ? `${actor.role}:${actor.username}` : 'BRIDGE_ADMIN'}`;
+    if (!options?.bypassCache) {
+      const cached = degustacionesReadCache.get(cacheKey);
+      if (cached && cached.expiresAt > Date.now()) {
+        return cached.data;
+      }
+    }
+
     const mapById = new Map<string, any>();
     const activeClient = actor
       ? getScopedTradeClient(tradeSupabaseCfg, {
@@ -1135,6 +1225,27 @@ async function startServer() {
       }
     }
 
+    const sorted = sortDegustacionesServer(Array.from(mapById.values()), false);
+    if (degustacionesReadCache.size > 100) {
+      degustacionesReadCache.clear();
+    }
+    degustacionesReadCache.set(cacheKey, {
+      data: sorted,
+      expiresAt: Date.now() + DEGUSTACIONES_READ_CACHE_TTL_MS
+    });
+    return sorted;
+  }
+
+  async function loadAllMergedDegustacionesForAllBranches(options?: { bypassCache?: boolean }): Promise<any[]> {
+    const [occidente, centro] = await Promise.all([
+      loadAllMergedDegustaciones('OCCIDENTE', undefined, options),
+      loadAllMergedDegustaciones('CENTRO', undefined, options)
+    ]);
+    const mapById = new Map<string, any>();
+    for (const row of [...occidente, ...centro]) {
+      if (!row?.id) continue;
+      mapById.set(row.id, row);
+    }
     return sortDegustacionesServer(Array.from(mapById.values()), false);
   }
 
@@ -1203,85 +1314,198 @@ async function startServer() {
     }
   });
 
-  app.get("/api/degustaciones", authenticateToken, async (req: any, res: any) => {
-    try {
-      const scope = resolveRequestSucursalScope(req);
-      if (!scope.ok) {
-        return res.status(scope.status).json({ success: false, code: scope.code, error: scope.error });
-      }
-
-      let list = await loadAllMergedDegustaciones(scope.sucursal, {
-        username: req.user.username,
-        role: scope.role,
-        vendorId: String(req.user.vendorId || '')
-      });
-
-      // Si se solicita explícitamente solo las propias del vendedor (`?mine=true`)
-      if (req.query.mine === 'true' && scope.role === 'VENDEDOR') {
-        const uKey = String(req.user.username || '').toUpperCase().trim();
-        const uId = String(req.user.vendorId || '').toUpperCase().trim();
-        list = list.filter((d) => {
-          const dv = String(d.vendedorNombre || '').toUpperCase().trim();
-          const dvid = String(d.vendedorId || '').toUpperCase().trim();
-          return (
-            (uKey && (dv.includes(uKey) || uKey.includes(dv))) ||
-            (uId && dvid === uId)
-          );
-        });
-      }
-
-      // Filtros opcionales dentro de la misma sucursal autorizada
-      if (req.query.id) {
-        const cleanReqId = String(req.query.id).replace(/^DEG-/, '').trim();
-        list = list.filter(d => String(d.id || '').replace(/^DEG-/, '') === cleanReqId);
-      }
-      if (req.query.tag) {
-        const t = String(req.query.tag).toUpperCase().trim();
-        list = list.filter(d =>
-          String(d.id || '').toUpperCase().includes(t) ||
-          String(d.clienteNombre || '').toUpperCase().includes(t) ||
-          String(d.observaciones || '').toUpperCase().includes(t)
-        );
-      }
-      if (req.query.vendedor) {
-        const v = String(req.query.vendedor).toUpperCase().trim();
-        list = list.filter(d => 
-          (d.vendedorNombre || '').toUpperCase().includes(v) ||
-          (d.vendedorId || '').toUpperCase().includes(v)
-        );
-      }
-      if (req.query.estado) {
-        const e = String(req.query.estado).toUpperCase().trim();
-        list = list.filter(d => (d.estado || '').toUpperCase() === e);
-      }
-      if (req.query.fecha) {
-        const f = String(req.query.fecha).trim();
-        list = list.filter(d => d.fecha === f);
-      }
-
-      res.json({
-        success: true,
-        sucursal: scope.sucursal,
-        count: list.length,
-        data: list,
-        source: tradeSupabase ? 'supabase_primary' : 'memory_fallback'
-      });
-    } catch (err: any) {
-      console.error("Error fetching degustaciones via API:", err);
-      res.status(500).json({ error: "Error al consultar degustaciones", details: err?.message });
+  function applyDegustacionesQueryFilters(list: any[], query: any): any[] {
+    let filtered = list;
+    if (query.id) {
+      const cleanReqId = String(query.id).replace(/^DEG-/, '').trim();
+      filtered = filtered.filter(d => String(d.id || '').replace(/^DEG-/, '') === cleanReqId);
     }
+    if (query.tag) {
+      const t = String(query.tag).toUpperCase().trim();
+      filtered = filtered.filter(d =>
+        String(d.id || '').toUpperCase().includes(t) ||
+        String(d.clienteNombre || '').toUpperCase().includes(t) ||
+        String(d.observaciones || '').toUpperCase().includes(t)
+      );
+    }
+    if (query.vendedor) {
+      const v = String(query.vendedor).toUpperCase().trim();
+      filtered = filtered.filter(d =>
+        (d.vendedorNombre || '').toUpperCase().includes(v) ||
+        (d.vendedorId || '').toUpperCase().includes(v)
+      );
+    }
+    if (query.estado) {
+      const e = String(query.estado).toUpperCase().trim();
+      filtered = filtered.filter(d => (d.estado || '').toUpperCase() === e);
+    }
+    if (query.fecha) {
+      const f = String(query.fecha).trim();
+      filtered = filtered.filter(d => d.fecha === f);
+    }
+    return filtered;
+  }
+
+  app.get("/api/degustaciones", async (req: any, res: any) => {
+    // 1. Puente autorizado para el programa hermano de Trade Marketing (https://trade-marketing-qi6j.onrender.com o X-Sync-Token)
+    if (!req.headers.authorization && isAuthorizedTradeBridgeRequest(req)) {
+      try {
+        const requestedBranch = String(req.query.sucursal || '').toUpperCase().trim();
+        let list: any[];
+        let resolvedSucursalLabel: string = 'ALL';
+        if (requestedBranch === 'CENTRO' || requestedBranch === 'OCCIDENTE') {
+          list = await loadAllMergedDegustaciones(requestedBranch as Sucursal);
+          resolvedSucursalLabel = requestedBranch;
+        } else {
+          list = await loadAllMergedDegustacionesForAllBranches();
+        }
+
+        // Enriquecer ruta con etiqueta explícita de sede CENTRO cuando falte para que el clasificador Va() de Trade Marketing nunca la confunda con OCCIDENTE
+        const bridgeList = applyDegustacionesQueryFilters(list, req.query).map((d) => {
+          const suc = normalizeSucursal(d.sucursal) || 'OCCIDENTE';
+          const rutaStr = String(d.ruta || '').trim();
+          const hasCentroMarker = /centro|caracas|valencia|aragua|maracay|miranda|carabobo/i.test(
+            `${rutaStr} ${d.clienteNombre || ''} ${d.observaciones || ''}`
+          );
+          return {
+            ...d,
+            sucursal: suc,
+            ruta: suc === 'CENTRO' && !hasCentroMarker ? `${rutaStr || 'RUTA CENTRO'} [SUCURSAL CENTRO]` : rutaStr
+          };
+        });
+
+        res.setHeader('Cache-Control', 'no-store');
+        res.setHeader('X-Trade-Bridge', 'active');
+        return res.json({
+          success: true,
+          bridge: true,
+          sucursal: resolvedSucursalLabel,
+          count: bridgeList.length,
+          data: bridgeList,
+          source: tradeSupabase ? 'supabase_primary' : 'memory_fallback'
+        });
+      } catch (err: any) {
+        console.error("[TRADE BRIDGE] Error fetching degustaciones:", err);
+        return res.status(500).json({ success: false, error: "Error al consultar degustaciones", details: err?.message });
+      }
+    }
+
+    // 2. Ruta estándar autenticada por JWT de la aplicación FDV (aislamiento estricto por sucursal)
+    return authenticateToken(req, res, async () => {
+      try {
+        const scope = resolveRequestSucursalScope(req);
+        if (!scope.ok) {
+          return res.status(scope.status).json({ success: false, code: scope.code, error: scope.error });
+        }
+
+        let list = await loadAllMergedDegustaciones(scope.sucursal, {
+          username: req.user.username,
+          role: scope.role,
+          vendorId: String(req.user.vendorId || '')
+        });
+
+        // Si se solicita explícitamente solo las propias del vendedor (`?mine=true`)
+        if (req.query.mine === 'true' && scope.role === 'VENDEDOR') {
+          const uKey = String(req.user.username || '').toUpperCase().trim();
+          const uId = String(req.user.vendorId || '').toUpperCase().trim();
+          list = list.filter((d) => {
+            const dv = String(d.vendedorNombre || '').toUpperCase().trim();
+            const dvid = String(d.vendedorId || '').toUpperCase().trim();
+            return (
+              (uKey && (dv.includes(uKey) || uKey.includes(dv))) ||
+              (uId && dvid === uId)
+            );
+          });
+        }
+
+        list = applyDegustacionesQueryFilters(list, req.query);
+
+        res.json({
+          success: true,
+          sucursal: scope.sucursal,
+          count: list.length,
+          data: list,
+          source: tradeSupabase ? 'supabase_primary' : 'memory_fallback'
+        });
+      } catch (err: any) {
+        console.error("Error fetching degustaciones via API:", err);
+        res.status(500).json({ error: "Error al consultar degustaciones", details: err?.message });
+      }
+    });
   });
 
-  const GOOGLE_SCRIPT_WEBHOOK_URL = process.env.GOOGLE_SCRIPT_WEBHOOK_URL || '';
-  const GERENCIA_TRADE_API_URL =
-    process.env.TRADE_MARKETING_API_URL ||
-    process.env.GERENCIA_TRADE_API_URL ||
-    '';
-  const TRADE_MARKETING_API_KEY = process.env.TRADE_MARKETING_API_KEY || '';
-  const GERENCIA_UTERIO_SURVEYS_URL = process.env.GERENCIA_UTERIO_SURVEYS_URL || '';
-  const GERENCIA_UTERIO_ANON_KEY = process.env.GERENCIA_UTERIO_ANON_KEY || '';
-  const GERENCIA_SUPABASE_SURVEYS_URL = process.env.GERENCIA_SUPABASE_SURVEYS_URL || (SUPABASE_URL ? `${SUPABASE_URL}/rest/v1/surveys` : '');
-  const GERENCIA_SUPABASE_ANON_KEY = process.env.GERENCIA_SUPABASE_ANON_KEY || SUPABASE_SERVICE_ROLE_KEY || '';
+  function deriveSupabaseSurveysUrlFromJwt(token: string): string {
+    if (!token) return '';
+    try {
+      const parts = token.split('.');
+      if (parts.length < 2) return '';
+      const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'));
+      const ref = typeof payload?.ref === 'string' ? payload.ref.trim() : '';
+      if (/^[a-z0-9]{12,30}$/i.test(ref)) {
+        return `https://${ref}.supabase.co/rest/v1/surveys`;
+      }
+    } catch {}
+    return '';
+  }
+
+  function resolveConfiguredEnvUrl(primary: string | undefined, secondary: string | undefined, fallback: string): string {
+    if (primary !== undefined) return primary.trim();
+    if (secondary !== undefined) return secondary.trim();
+    return fallback;
+  }
+
+  const DEFAULT_GERENCIA_TRADE_API_URL = 'https://codizulca-dashboard-4.onrender.com/api/degustaciones';
+  const GOOGLE_SCRIPT_WEBHOOK_URL = (process.env.GOOGLE_SCRIPT_WEBHOOK_URL || '').trim();
+  const GERENCIA_TRADE_API_URL = resolveConfiguredEnvUrl(
+    process.env.TRADE_MARKETING_API_URL,
+    process.env.GERENCIA_TRADE_API_URL,
+    DEFAULT_GERENCIA_TRADE_API_URL
+  );
+  const TRADE_MARKETING_API_KEY = (process.env.TRADE_MARKETING_API_KEY || '').trim();
+  const GERENCIA_UTERIO_ANON_KEY = (process.env.GERENCIA_UTERIO_ANON_KEY || '').trim();
+  const GERENCIA_UTERIO_SURVEYS_URL =
+    process.env.GERENCIA_UTERIO_SURVEYS_URL !== undefined
+      ? process.env.GERENCIA_UTERIO_SURVEYS_URL.trim()
+      : deriveSupabaseSurveysUrlFromJwt(GERENCIA_UTERIO_ANON_KEY);
+  const GERENCIA_SUPABASE_SURVEYS_URL =
+    process.env.GERENCIA_SUPABASE_SURVEYS_URL !== undefined
+      ? process.env.GERENCIA_SUPABASE_SURVEYS_URL.trim()
+      : (SUPABASE_URL ? `${SUPABASE_URL}/rest/v1/surveys` : '');
+  const GERENCIA_SUPABASE_ANON_KEY = (process.env.GERENCIA_SUPABASE_ANON_KEY || SUPABASE_SERVICE_ROLE_KEY || '').trim();
+
+  getTradeSyncHealthSummary = () => ({
+    bridgeOrigins: Array.from(TRADE_MARKETING_BRIDGE_ORIGINS),
+    configuredTargets: {
+      tradeMarketingBridgePull: true,
+      gerenciaWebhook: Boolean(GERENCIA_TRADE_API_URL),
+      uterioSurveys: Boolean(GERENCIA_UTERIO_SURVEYS_URL && GERENCIA_UTERIO_ANON_KEY),
+      supabaseSurveys: Boolean(GERENCIA_SUPABASE_SURVEYS_URL && GERENCIA_SUPABASE_ANON_KEY),
+      googleScript: Boolean(GOOGLE_SCRIPT_WEBHOOK_URL)
+    },
+    pendingOutboxCount: tradeSyncOutbox.size,
+    totalDelivered: tradeSyncTelemetry.totalDelivered,
+    totalQueuedForRetry: tradeSyncTelemetry.totalQueuedForRetry,
+    totalRetriesSucceeded: tradeSyncTelemetry.totalRetriesSucceeded,
+    lastDeliveredAt: tradeSyncTelemetry.lastDeliveredAt
+  });
+
+  app.get("/api/degustaciones/sync-status", authenticateToken, (_req: any, res: any) => {
+    const pendingItems = Array.from(tradeSyncOutbox.entries()).map(([id, entry]) => ({
+      id,
+      attempts: entry.attempts,
+      maxAttempts: entry.maxAttempts,
+      pendingChannels: entry.pendingChannels,
+      lastAttemptAt: entry.lastAttemptAt,
+      nextRetryAt: new Date(entry.nextRetryAt).toISOString(),
+      lastError: entry.lastError || null
+    }));
+    return res.json({
+      success: true,
+      ...getTradeSyncHealthSummary!(),
+      pendingItems,
+      lastBatchSync: tradeSyncTelemetry.lastBatchSync
+    });
+  });
 
   // Configuración de Supabase para el Programa de Pedidos Manuales (gestor-de-pedidos-pro)
   const PEDIDOS_MANUALES_SUPABASE_URL = process.env.PEDIDOS_MANUALES_SUPABASE_URL || 'https://vxduxyrbeybhhbpdyqoc.supabase.co';
@@ -1341,8 +1565,11 @@ async function startServer() {
       : `Agendada por ${vendedorName}. Kilos: ${kilosNum}. Personas: ${targetNum}.`;
     const fullComments = `${contactPrefix}${bodyNote}`.trim();
 
+    const normSucursal = normalizeSucursal(item.sucursal);
+
     return {
       id: recordId,
+      ...(normSucursal ? { sucursal: normSucursal } : {}),
       date: dmyDate,
       time: timeStr,
       activity: `Degustación ${productStr} - Solicitada por ${vendedorName}`,
@@ -1476,9 +1703,12 @@ async function startServer() {
       ? rawPromoter
       : '';
 
+    const normSucursal = normalizeSucursal(item.sucursal);
+
     const commentsObj = {
       isTasting: true,
       source: 'vendedor_app',
+      ...(normSucursal ? { sucursal: normSucursal } : {}),
       degustacionId: item.id,
       id: item.id,
       client: item.clienteNombre,
@@ -1524,8 +1754,17 @@ async function startServer() {
     };
   }
 
-  async function upsertSurveyAtSupabase(url: string, apiKey: string, cleanId: string, payload: any): Promise<boolean> {
+  async function upsertSurveyAtSupabase(
+    url: string,
+    apiKey: string,
+    cleanId: string,
+    payload: any,
+    retryOpts?: { timeoutMs?: number; maxAttempts?: number }
+  ): Promise<boolean> {
     if (!url || !apiKey || !cleanId) return false;
+
+    const timeoutMs = retryOpts?.timeoutMs ?? 8000;
+    const maxAttempts = retryOpts?.maxAttempts ?? 2;
 
     // Lock serializado por (endpoint + degustacionId) para eliminar condiciones de carrera TOCTOU
     const lockKey = `${url}::${cleanId}`;
@@ -1533,7 +1772,7 @@ async function startServer() {
 
     const runUpsert = async (): Promise<boolean> => {
       try {
-        const searchUrl = `${url}?comments=like.*${encodeURIComponent(cleanId)}*&select=id&limit=5`;
+        const searchUrl = `${url}?comments=like.*${encodeURIComponent(cleanId)}*&select=id,created_at&order=created_at.asc&limit=10`;
         const searchRes = await fetchWithRetry(
           searchUrl,
           {
@@ -1543,29 +1782,51 @@ async function startServer() {
               'Authorization': `Bearer ${apiKey}`
             }
           },
-          { timeoutMs: 8000, maxAttempts: 2 }
+          { timeoutMs, maxAttempts }
         );
 
-        if (searchRes.ok) {
-          const records = await searchRes.json();
-          if (Array.isArray(records) && records.length > 0 && records[0].id) {
-            const updateUrl = `${url}?id=eq.${records[0].id}`;
-            const patchRes = await fetchWithRetry(
-              updateUrl,
-              {
-                method: 'PATCH',
-                headers: {
-                  'apikey': apiKey,
-                  'Authorization': `Bearer ${apiKey}`,
-                  'Content-Type': 'application/json',
-                  'Prefer': 'return=representation'
-                },
-                body: JSON.stringify(payload)
+        // NUNCA hacer POST ciego si el GET de deduplicación falló (evita insertar filas duplicadas en fallos transitorios)
+        if (!searchRes.ok) {
+          return false;
+        }
+
+        const records = await searchRes.json();
+        if (Array.isArray(records) && records.length > 0 && records[0].id) {
+          const canonicalId = records[0].id;
+          const updateUrl = `${url}?id=eq.${encodeURIComponent(String(canonicalId))}`;
+          const patchRes = await fetchWithRetry(
+            updateUrl,
+            {
+              method: 'PATCH',
+              headers: {
+                'apikey': apiKey,
+                'Authorization': `Bearer ${apiKey}`,
+                'Content-Type': 'application/json',
+                'Prefer': 'return=representation'
               },
-              { timeoutMs: 8000, maxAttempts: 2 }
-            );
-            return patchRes.ok;
+              body: JSON.stringify(payload)
+            },
+            { timeoutMs, maxAttempts }
+          );
+
+          // Auto-limpieza de filas duplicadas históricas para el mismo degustacionId
+          if (patchRes.ok && records.length > 1) {
+            const extraIds = records.slice(1).map((r: any) => r?.id).filter(Boolean);
+            for (const dupId of extraIds) {
+              fetchWithRetry(
+                `${url}?id=eq.${encodeURIComponent(String(dupId))}`,
+                {
+                  method: 'DELETE',
+                  headers: {
+                    'apikey': apiKey,
+                    'Authorization': `Bearer ${apiKey}`
+                  }
+                },
+                { timeoutMs: 5000, maxAttempts: 1 }
+              ).catch(() => {});
+            }
           }
+          return patchRes.ok;
         }
 
         const postRes = await fetchWithRetry(
@@ -1580,7 +1841,7 @@ async function startServer() {
             },
             body: JSON.stringify(payload)
           },
-          { timeoutMs: 8000, maxAttempts: 2 }
+          { timeoutMs, maxAttempts }
         );
         return postRes.ok;
       } catch (_) {
@@ -1599,13 +1860,116 @@ async function startServer() {
     }
   }
 
-  async function syncToGerenciaDirect(item: any, existingRemote?: any) {
+  async function syncToGoogleScript(
+    item: any,
+    retryOpts?: { timeoutMs?: number; maxAttempts?: number }
+  ): Promise<{ attempted: boolean; ok: boolean; status: number }> {
+    if (!GOOGLE_SCRIPT_WEBHOOK_URL) {
+      return { attempted: false, ok: false, status: 0 };
+    }
+    try {
+      const res = await fetchWithRetry(
+        GOOGLE_SCRIPT_WEBHOOK_URL,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            action: 'ADD_DEGUSTACION',
+            timestamp: new Date().toISOString(),
+            id: item.id,
+            sucursal: normalizeSucursal(item.sucursal) || 'OCCIDENTE',
+            fechaRegistro: item.createdAt || new Date().toISOString(),
+            vendedor: item.vendedorNombre || item.vendedor,
+            ruta: item.ruta || item.vendedorId,
+            clienteCodigo: item.clienteCodigo,
+            clienteNombre: item.clienteNombre,
+            fechaDegustacion: item.fecha || item.fechaDegustacion,
+            turno: item.turno,
+            hora: item.hora,
+            productos: Array.isArray(item.productos) ? item.productos.join(', ') : item.productos,
+            kilosEstimados: item.kilosEstimados,
+            personasEstimadas: item.personasEstimadas,
+            requierePromotora: item.requierePromotora ? 'SI' : 'NO',
+            materialPop: item.materialPop ? 'SI' : 'NO',
+            contactoPunto: item.contactoPunto || '',
+            telefonoContacto: item.telefonoContacto || '',
+            estado: item.estado || 'SOLICITADA',
+            promotoraAsignada: item.promotoraAsignada || '',
+            notasTradeMarketing: item.notasTradeMarketing || '',
+            observaciones: item.observaciones || ''
+          })
+        },
+        { timeoutMs: retryOpts?.timeoutMs ?? 10000, maxAttempts: retryOpts?.maxAttempts ?? 2 }
+      );
+      return { attempted: true, ok: res.ok, status: res.status };
+    } catch (err) {
+      console.warn("Failed to sync with Google Script:", err);
+      return { attempted: true, ok: false, status: 0 };
+    }
+  }
+
+  const TRADE_OUTBOX_BASE_DELAY_MS = Math.max(
+    200,
+    parseInt(process.env.TRADE_SYNC_OUTBOX_BASE_DELAY_MS || '15000', 10) || 15000
+  );
+  const TRADE_OUTBOX_INTERVAL_MS = Math.max(
+    150,
+    parseInt(process.env.TRADE_SYNC_OUTBOX_INTERVAL_MS || '15000', 10) || 15000
+  );
+
+  function enqueueTradeSyncRetry(record: any, failedChannels: string[], lastError?: string) {
+    if (!record?.id || failedChannels.length === 0) return;
+    const existing = tradeSyncOutbox.get(record.id);
+    const nextAttempts = existing ? existing.attempts + 1 : 1;
+    const maxAttempts = 6;
+    if (nextAttempts > maxAttempts) {
+      tradeSyncOutbox.delete(record.id);
+      tradeSyncTelemetry.totalRetriesExhausted++;
+      console.warn(`[TRADE OUTBOX] Máximo de reintentos alcanzado para ${record.id} (${failedChannels.join(', ')})`);
+      return;
+    }
+    const backoffMs = Math.min(300_000, TRADE_OUTBOX_BASE_DELAY_MS * Math.pow(2, nextAttempts - 1));
+    tradeSyncOutbox.set(record.id, {
+      record,
+      attempts: nextAttempts,
+      maxAttempts,
+      nextRetryAt: Date.now() + backoffMs,
+      pendingChannels: failedChannels,
+      lastAttemptAt: new Date().toISOString(),
+      lastError
+    });
+    if (!existing) {
+      tradeSyncTelemetry.totalQueuedForRetry++;
+    }
+  }
+
+  async function syncToGerenciaDirect(
+    item: any,
+    existingRemote?: any,
+    options?: {
+      timeoutMs?: number;
+      maxAttempts?: number;
+      skipOutboxEnqueue?: boolean;
+      onlyChannels?: Set<string>;
+      includeGoogleScript?: boolean;
+    }
+  ) {
     const startedAt = Date.now();
+    const timeoutMs = options?.timeoutMs ?? 10000;
+    const maxAttempts = options?.maxAttempts ?? 2;
+    const only = options?.onlyChannels;
+    const includeGoogleScript = options?.includeGoogleScript ?? true;
+    const shouldRun = (ch: string) => !only || only.has(ch);
+
     const result = {
       localJson: false,
       tradeMarketingWebhook: { attempted: false, ok: false, status: 0 as number },
       supabaseSurveys: false,
       uterioSurveys: false,
+      googleScript: { attempted: false, ok: false, status: 0 as number },
+      allConfiguredOk: true,
+      failedChannels: [] as string[],
+      queuedForRetry: false,
       latencyMs: 0
     };
 
@@ -1627,9 +1991,14 @@ async function startServer() {
         tradeHeaders['Authorization'] = `Bearer ${TRADE_MARKETING_API_KEY}`;
       }
 
-      const [jsonOk, webhookRes, uterioOk, supaSurveyOk] = await Promise.all([
-        syncToTradeMarketingJson(norm).then(() => true).catch(() => false),
-        GERENCIA_TRADE_API_URL
+      const uterioConfigured = Boolean(GERENCIA_UTERIO_SURVEYS_URL && GERENCIA_UTERIO_ANON_KEY);
+      const supaSurveyConfigured = Boolean(GERENCIA_SUPABASE_SURVEYS_URL && GERENCIA_SUPABASE_ANON_KEY);
+
+      const [jsonOk, webhookRes, uterioOk, supaSurveyOk, gscriptRes] = await Promise.all([
+        shouldRun('localJson')
+          ? syncToTradeMarketingJson(norm).then(() => true).catch(() => false)
+          : Promise.resolve(true),
+        GERENCIA_TRADE_API_URL && shouldRun('tradeMarketingWebhook')
           ? (result.tradeMarketingWebhook.attempted = true,
             fetchWithRetry(
               GERENCIA_TRADE_API_URL,
@@ -1638,26 +2007,104 @@ async function startServer() {
                 headers: tradeHeaders,
                 body: JSON.stringify(tradeItem)
               },
-              { timeoutMs: 8000, maxAttempts: 2 }
+              { timeoutMs, maxAttempts }
             )
               .then((r) => ({ ok: r.ok, status: r.status }))
               .catch(() => ({ ok: false, status: 0 })))
-          : Promise.resolve({ ok: false, status: 0 }),
-        upsertSurveyAtSupabase(GERENCIA_UTERIO_SURVEYS_URL, GERENCIA_UTERIO_ANON_KEY, norm.id, surveyPayload),
-        upsertSurveyAtSupabase(GERENCIA_SUPABASE_SURVEYS_URL, GERENCIA_SUPABASE_ANON_KEY, norm.id, surveyPayload)
+          : Promise.resolve({ ok: !GERENCIA_TRADE_API_URL || !shouldRun('tradeMarketingWebhook'), status: 0 }),
+        uterioConfigured && shouldRun('uterioSurveys')
+          ? upsertSurveyAtSupabase(GERENCIA_UTERIO_SURVEYS_URL, GERENCIA_UTERIO_ANON_KEY, norm.id, surveyPayload, { timeoutMs, maxAttempts })
+          : Promise.resolve(false),
+        supaSurveyConfigured && shouldRun('supabaseSurveys')
+          ? upsertSurveyAtSupabase(GERENCIA_SUPABASE_SURVEYS_URL, GERENCIA_SUPABASE_ANON_KEY, norm.id, surveyPayload, { timeoutMs, maxAttempts })
+          : Promise.resolve(false),
+        includeGoogleScript && GOOGLE_SCRIPT_WEBHOOK_URL && shouldRun('googleScript')
+          ? syncToGoogleScript(norm, { timeoutMs, maxAttempts })
+          : Promise.resolve({ attempted: false, ok: false, status: 0 })
       ]);
 
       result.localJson = jsonOk;
-      result.tradeMarketingWebhook.ok = webhookRes.ok;
+      result.tradeMarketingWebhook.ok = result.tradeMarketingWebhook.attempted ? webhookRes.ok : false;
       result.tradeMarketingWebhook.status = webhookRes.status;
       result.uterioSurveys = uterioOk;
       result.supabaseSurveys = supaSurveyOk;
+      result.googleScript = gscriptRes;
+
+      const failedChannels: string[] = [];
+      if (result.tradeMarketingWebhook.attempted && !result.tradeMarketingWebhook.ok) {
+        failedChannels.push('tradeMarketingWebhook');
+      }
+      if (uterioConfigured && shouldRun('uterioSurveys') && !uterioOk) {
+        failedChannels.push('uterioSurveys');
+      }
+      if (supaSurveyConfigured && shouldRun('supabaseSurveys') && !supaSurveyOk) {
+        failedChannels.push('supabaseSurveys');
+      }
+      if (gscriptRes.attempted && !gscriptRes.ok) {
+        failedChannels.push('googleScript');
+      }
+
+      result.failedChannels = failedChannels;
+      result.allConfiguredOk = failedChannels.length === 0;
+
+      if (result.allConfiguredOk) {
+        tradeSyncOutbox.delete(norm.id);
+        tradeSyncTelemetry.totalDelivered++;
+        tradeSyncTelemetry.lastDeliveredAt = new Date().toISOString();
+      } else if (!options?.skipOutboxEnqueue) {
+        enqueueTradeSyncRetry(
+          norm,
+          failedChannels,
+          `Fallos en canales: ${failedChannels.join(', ')} (webhook HTTP ${result.tradeMarketingWebhook.status})`
+        );
+        result.queuedForRetry = tradeSyncOutbox.has(norm.id);
+      }
     } catch (err) {
       console.warn("Failed to sync directly to Gerencia:", err);
+      result.allConfiguredOk = false;
     }
 
     result.latencyMs = Date.now() - startedAt;
     return result;
+  }
+
+  let isSweepingTradeOutbox = false;
+  async function processTradeSyncOutbox() {
+    if (isSweepingTradeOutbox || tradeSyncOutbox.size === 0) return;
+    isSweepingTradeOutbox = true;
+    try {
+      const now = Date.now();
+      for (const [id, entry] of Array.from(tradeSyncOutbox.entries())) {
+        if (entry.nextRetryAt > now) continue;
+        // Reintento tolerante a cold start de Render (25s por intento) solo en los canales que fallaron
+        const retryRes = await syncToGerenciaDirect(entry.record, undefined, {
+          timeoutMs: 25000,
+          maxAttempts: 2,
+          skipOutboxEnqueue: true,
+          onlyChannels: new Set(entry.pendingChannels),
+          includeGoogleScript: entry.pendingChannels.includes('googleScript')
+        });
+        if (retryRes.allConfiguredOk) {
+          tradeSyncOutbox.delete(id);
+          tradeSyncTelemetry.totalRetriesSucceeded++;
+        } else {
+          enqueueTradeSyncRetry(
+            entry.record,
+            retryRes.failedChannels.length > 0 ? retryRes.failedChannels : entry.pendingChannels,
+            `Reintento #${entry.attempts} pendiente (${retryRes.failedChannels.join(', ')})`
+          );
+        }
+      }
+    } finally {
+      isSweepingTradeOutbox = false;
+    }
+  }
+
+  const tradeOutboxTimer = setInterval(() => {
+    processTradeSyncOutbox().catch(() => {});
+  }, TRADE_OUTBOX_INTERVAL_MS);
+  if (typeof (tradeOutboxTimer as any).unref === 'function') {
+    (tradeOutboxTimer as any).unref();
   }
 
   async function deleteFromGerenciaDirect(id: string) {
@@ -1705,7 +2152,13 @@ async function startServer() {
   // ENDPOINT DE SINCRONIZACIÓN INTEGRAL DE DEGUSTACIONES CON TRADE MARKETING (con coalescing anti-tormenta y delimitación por sucursal)
   app.post("/api/degustaciones/sync-gerencia", authenticateToken, async (req: any, res: any) => {
     try {
-      const scope = resolveRequestSucursalScope(req);
+      const userRoleUpper = String(req.user?.role || '').toUpperCase().trim();
+      const requestedSucRaw = String(req.body?.sucursal || req.query?.sucursal || '').toUpperCase().trim();
+      const syncAllBranches = userRoleUpper === 'ADMIN' && requestedSucRaw === 'ALL';
+
+      const scope = syncAllBranches
+        ? { ok: true as const, role: userRoleUpper, sucursal: 'OCCIDENTE' as Sucursal }
+        : resolveRequestSucursalScope(req);
       if (!scope.ok) {
         return res.status(scope.status).json({ success: false, code: scope.code, error: scope.error });
       }
@@ -1728,24 +2181,32 @@ async function startServer() {
       }
 
       inFlightFullTradeSync = (async () => {
-        console.log(`[SYNC TRADE] Sincronizando degustaciones de ${scope.sucursal} con Trade Marketing...`);
-        const mergedDesc = await loadAllMergedDegustaciones(scope.sucursal, {
-          username: req.user.username,
-          role: scope.role,
-          vendorId: String(req.user.vendorId || '')
-        });
+        console.log(`[SYNC TRADE] Sincronizando degustaciones de ${syncAllBranches ? 'TODAS LAS SEDES' : scope.sucursal} con Trade Marketing...`);
+        const mergedDesc = syncAllBranches
+          ? await loadAllMergedDegustacionesForAllBranches({ bypassCache: true })
+          : await loadAllMergedDegustaciones(
+              scope.sucursal,
+              {
+                username: req.user.username,
+                role: scope.role,
+                vendorId: String(req.user.vendorId || '')
+              },
+              { bypassCache: true }
+            );
 
-        // 1. Asegurar que todas las degustaciones de esta sucursal estén en Supabase con sucursal explícita
-        const scopedClient = getScopedTradeClient(tradeSupabaseCfg, {
-          username: req.user.username,
-          role: scope.role,
-          vendorId: String(req.user.vendorId || ''),
-          sucursal: scope.sucursal
-        });
+        // 1. Asegurar que todas las degustaciones estén en Supabase con sucursal explícita
+        const scopedClient = syncAllBranches
+          ? tradeSupabase
+          : getScopedTradeClient(tradeSupabaseCfg, {
+              username: req.user.username,
+              role: scope.role,
+              vendorId: String(req.user.vendorId || ''),
+              sucursal: scope.sucursal
+            });
         if (scopedClient && mergedDesc.length > 0) {
           const supaRows = mergedDesc.map(record => ({
             id: record.id,
-            sucursal: scope.sucursal,
+            sucursal: normalizeSucursal(record.sucursal) || scope.sucursal,
             cliente_codigo: record.clienteCodigo || 'PDV',
             cliente_nombre: record.clienteNombre,
             vendedor_nombre: record.vendedorNombre || 'Vendedor',
@@ -1773,7 +2234,7 @@ async function startServer() {
           if (
             upErr &&
             !tradeSupabaseCfg.strictSucursalColumn &&
-            scope.sucursal === 'OCCIDENTE' &&
+            (scope.sucursal === 'OCCIDENTE' || syncAllBranches) &&
             /sucursal|schema cache|42703|PGRST204/i.test(String(upErr.message || upErr.code || ''))
           ) {
             const legacyRows = supaRows.map(({ sucursal: _s, ...rest }) => rest);
@@ -1785,7 +2246,7 @@ async function startServer() {
         const remoteById = new Map<string, any>();
         if (GERENCIA_TRADE_API_URL) {
           try {
-            const remRes = await fetchWithRetry(GERENCIA_TRADE_API_URL, {}, { timeoutMs: 6000, maxAttempts: 1 });
+            const remRes = await fetchWithRetry(GERENCIA_TRADE_API_URL, {}, { timeoutMs: 12000, maxAttempts: 2 });
             if (remRes.ok) {
               const remJson = await remRes.json();
               if (Array.isArray(remJson)) {
@@ -1799,28 +2260,81 @@ async function startServer() {
 
         // 3. Sincronizar en data_degustaciones.json de forma atómica
         await syncToTradeMarketingJson(mergedDesc);
+        invalidateDegustacionesReadCache();
 
-        // 4. Sincronizar en orden ascendente (lotes controlados de 5 para evitar saturación)
+        // 4. Sincronizar en orden ascendente con métricas reales por canal (lotes controlados de 4)
         const orderedAsc = sortDegustacionesServer(mergedDesc, true);
         let countSynced = 0;
-        for (const item of orderedAsc) {
-          const degId = `DEG-${item.id}`;
-          await syncToGerenciaDirect(item, remoteById.get(degId));
-          countSynced++;
+        let countFailed = 0;
+        let countQueued = 0;
+        const channels = {
+          webhook: { attempted: 0, ok: 0 },
+          uterioSurveys: { attempted: 0, ok: 0 },
+          supabaseSurveys: { attempted: 0, ok: 0 },
+          googleScript: { attempted: 0, ok: 0 }
+        };
+        const uterioActive = Boolean(GERENCIA_UTERIO_SURVEYS_URL && GERENCIA_UTERIO_ANON_KEY);
+        const supaSurveyActive = Boolean(GERENCIA_SUPABASE_SURVEYS_URL && GERENCIA_SUPABASE_ANON_KEY);
+
+        const batchSize = 4;
+        for (let i = 0; i < orderedAsc.length; i += batchSize) {
+          const chunk = orderedAsc.slice(i, i + batchSize);
+          const results = await Promise.all(
+            chunk.map((item) => {
+              const degId = `DEG-${item.id}`;
+              return syncToGerenciaDirect(item, remoteById.get(degId), {
+                timeoutMs: 15000,
+                maxAttempts: 2,
+                includeGoogleScript: false
+              });
+            })
+          );
+          for (const r of results) {
+            if (r.tradeMarketingWebhook.attempted) {
+              channels.webhook.attempted++;
+              if (r.tradeMarketingWebhook.ok) channels.webhook.ok++;
+            }
+            if (uterioActive) {
+              channels.uterioSurveys.attempted++;
+              if (r.uterioSurveys) channels.uterioSurveys.ok++;
+            }
+            if (supaSurveyActive) {
+              channels.supabaseSurveys.attempted++;
+              if (r.supabaseSurveys) channels.supabaseSurveys.ok++;
+            }
+            if (r.googleScript.attempted) {
+              channels.googleScript.attempted++;
+              if (r.googleScript.ok) channels.googleScript.ok++;
+            }
+            if (r.allConfiguredOk) {
+              countSynced++;
+            } else {
+              countFailed++;
+              if (r.queuedForRetry) countQueued++;
+            }
+          }
         }
 
-        return {
+        const report = {
           total: mergedDesc.length,
           synced: countSynced,
+          failed: countFailed,
+          queuedForRetry: countQueued,
+          channels,
           timestamp: new Date().toISOString()
         };
+        tradeSyncTelemetry.lastBatchSync = report;
+        return report;
       })();
 
       try {
         const result = await inFlightFullTradeSync;
         res.json({
           success: true,
-          message: "Degustaciones sincronizadas y ordenadas correctamente en Trade Marketing",
+          message:
+            result.failed === 0
+              ? "Degustaciones sincronizadas y ordenadas correctamente en Trade Marketing"
+              : `Sincronización completada con ${result.failed} incidencias (${result.queuedForRetry} en cola de reintento automático)`,
           ...result
         });
       } finally {
@@ -1831,46 +2345,6 @@ async function startServer() {
       res.status(500).json({ error: "Error sincronizando con Trade Marketing", details: err?.message });
     }
   });
-
-  async function syncToGoogleScript(item: any) {
-    if (!GOOGLE_SCRIPT_WEBHOOK_URL) return;
-    try {
-      await fetchWithRetry(
-        GOOGLE_SCRIPT_WEBHOOK_URL,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            action: 'ADD_DEGUSTACION',
-            timestamp: new Date().toISOString(),
-            id: item.id,
-            fechaRegistro: item.createdAt || new Date().toISOString(),
-            vendedor: item.vendedorNombre || item.vendedor,
-            ruta: item.ruta || item.vendedorId,
-            clienteCodigo: item.clienteCodigo,
-            clienteNombre: item.clienteNombre,
-            fechaDegustacion: item.fecha || item.fechaDegustacion,
-            turno: item.turno,
-            hora: item.hora,
-            productos: Array.isArray(item.productos) ? item.productos.join(', ') : item.productos,
-            kilosEstimados: item.kilosEstimados,
-            personasEstimadas: item.personasEstimadas,
-            requierePromotora: item.requierePromotora ? 'SI' : 'NO',
-            materialPop: item.materialPop ? 'SI' : 'NO',
-            contactoPunto: item.contactoPunto || '',
-            telefonoContacto: item.telefonoContacto || '',
-            estado: item.estado || 'SOLICITADA',
-            promotoraAsignada: item.promotoraAsignada || '',
-            notasTradeMarketing: item.notasTradeMarketing || '',
-            observaciones: item.observaciones || ''
-          })
-        },
-        { timeoutMs: 8000, maxAttempts: 2 }
-      );
-    } catch (err) {
-      console.warn("Failed to sync with Google Script:", err);
-    }
-  }
 
   function buildSupabaseDegustacionRow(record: any, explicitSucursal: Sucursal) {
     return {
@@ -2130,14 +2604,12 @@ async function startServer() {
           }
         }
 
-        // B. Respaldo en memoria aislado con sucursal explícita
+        // B. Respaldo en memoria aislado con sucursal explícita + invalidación inmediata de caché de lectura Trade Bridge
         degustacionesMemoryStore.set(record.id, record);
+        invalidateDegustacionesReadCache();
 
-        // C. Sincronización secundaria (webhook opcional si configurado + JSON local)
-        const [directSync] = await Promise.all([
-          syncToGerenciaDirect(record),
-          syncToGoogleScript(record)
-        ]);
+        // C. Sincronización garantizada hacia Trade Marketing / Gerencia / Surveys / Google Sheets (con outbox automático ante fallos transitorios)
+        const directSync = await syncToGerenciaDirect(record);
 
         const syncSummary = {
           supabaseDegustaciones: supabaseDegustacionesOk,
@@ -2183,95 +2655,227 @@ async function startServer() {
     }
   });
 
-  app.put("/api/degustaciones/:id", authenticateToken, async (req: any, res: any) => {
-    try {
-      const scope = resolveRequestSucursalScope(req);
-      if (!scope.ok) {
-        return res.status(scope.status).json({ success: false, code: scope.code, error: scope.error });
-      }
+  const ALLOWED_BRIDGE_DEGUSTACION_STATES = new Set([
+    'SOLICITADA',
+    'APROBADA',
+    'RECHAZADA',
+    'CANCELADA',
+    'REALIZADA'
+  ]);
 
-      const { id } = req.params;
-      const updates = req.body || {};
-
-      const scopedClient = getScopedTradeClient(tradeSupabaseCfg, {
-        username: req.user.username,
-        role: scope.role,
-        vendorId: String(req.user.vendorId || ''),
-        sucursal: scope.sucursal
-      });
-
-      let existingRecord: any = degustacionesMemoryStore.get(id) || null;
-      if (scopedClient) {
-        try {
-          const { data: supaRow } = await scopedClient.from('degustaciones').select('*').eq('id', id).maybeSingle();
-          if (supaRow) {
-            existingRecord = normalizeDegustacionRecord(supaRow, normalizeSucursal(supaRow.sucursal) || 'OCCIDENTE');
-          }
-        } catch (_) {}
-      }
-
-      if (existingRecord) {
-        const existingSuc = normalizeSucursal(existingRecord.sucursal) || 'OCCIDENTE';
-        if (scope.role !== 'ADMIN' && existingSuc !== scope.sucursal) {
-          return res.status(403).json({
+  app.put("/api/degustaciones/:id", async (req: any, res: any) => {
+    // 1. Puente bidireccional autorizado exclusivo para retorno de estado desde Trade Marketing (https://trade-marketing-qi6j.onrender.com o X-Sync-Token)
+    if (!req.headers.authorization && isAuthorizedTradeBridgeRequest(req)) {
+      try {
+        const cleanId = String(req.params.id || '').replace(/^DEG-/, '').trim();
+        if (!/^deg-[a-zA-Z0-9._-]+$/i.test(cleanId)) {
+          return res.status(400).json({
             success: false,
-            code: 'CROSS_BRANCH_ACCESS_DENIED',
-            error: `No tienes permisos para modificar una degustación de la sucursal ${existingSuc}.`
+            code: 'INVALID_DEGUSTACION_ID',
+            error: 'Identificador de degustación inválido para retorno desde Trade Marketing.'
           });
         }
-      }
 
-      const targetSucursal: Sucursal =
-        (existingRecord && normalizeSucursal(existingRecord.sucursal)) || scope.sucursal;
-
-      const mergedRecord = normalizeDegustacionRecord(
-        {
-          ...(existingRecord || {}),
-          ...updates,
-          id,
-          sucursal: targetSucursal
-        },
-        targetSucursal
-      );
-
-      if (scopedClient) {
-        const supaUpdate: any = { updated_at: new Date().toISOString(), sucursal: targetSucursal };
-        if (updates.clienteNombre !== undefined) supaUpdate.cliente_nombre = updates.clienteNombre;
-        if (updates.vendedorNombre !== undefined) supaUpdate.vendedor_nombre = updates.vendedorNombre;
-        if (updates.estado !== undefined) supaUpdate.estado = updates.estado;
-        if (updates.notasTradeMarketing !== undefined) supaUpdate.notas_trade_marketing = updates.notasTradeMarketing;
-        if (updates.promotoraAsignada !== undefined) supaUpdate.promotora_asignada = updates.promotoraAsignada;
-        if (updates.resultado !== undefined) supaUpdate.resultado = updates.resultado;
-        if (updates.kilosEstimados !== undefined) supaUpdate.kilos_estimados = Number(updates.kilosEstimados) || 0;
-        if (updates.personasEstimadas !== undefined) supaUpdate.personas_estimadas = Number(updates.personasEstimadas) || 0;
-        if (updates.observaciones !== undefined) supaUpdate.observaciones = updates.observaciones;
-
-        let updateQuery = scopedClient.from('degustaciones').update(supaUpdate).eq('id', id).eq('sucursal', targetSucursal);
-        const { error: supaErr } = await updateQuery;
-        if (
-          supaErr &&
-          !tradeSupabaseCfg.strictSucursalColumn &&
-          targetSucursal === 'OCCIDENTE' &&
-          /sucursal|PGRST204|42703/i.test(String(supaErr.message || supaErr.code || ''))
-        ) {
-          delete supaUpdate.sucursal;
-          await scopedClient.from('degustaciones').update(supaUpdate).eq('id', id);
-        } else if (supaErr) {
-          console.warn("[SUPABASE] Error actualizando degustación:", supaErr.message);
+        const rawUpdates = req.body || {};
+        const sanitizedUpdates: Record<string, any> = {};
+        if (rawUpdates.estado !== undefined) {
+          const normEstado = String(rawUpdates.estado).toUpperCase().trim();
+          const mappedEstado =
+            normEstado === 'COMPLETADA' || normEstado === 'EJECUTADA'
+              ? 'REALIZADA'
+              : normEstado === 'NO_AUTORIZADA' || normEstado === 'NO_AUTORIZADO'
+                ? 'RECHAZADA'
+                : normEstado === 'EN_CURSO' || normEstado === 'PROGRAMADA' || normEstado === 'AUTORIZADA'
+                  ? 'APROBADA'
+                  : normEstado;
+          if (!ALLOWED_BRIDGE_DEGUSTACION_STATES.has(mappedEstado)) {
+            return res.status(400).json({
+              success: false,
+              code: 'INVALID_DEGUSTACION_STATE',
+              error: `Estado no permitido desde Trade Marketing: "${String(rawUpdates.estado)}".`
+            });
+          }
+          sanitizedUpdates.estado = mappedEstado;
         }
+        if (rawUpdates.promotoraAsignada !== undefined) {
+          sanitizedUpdates.promotoraAsignada = String(rawUpdates.promotoraAsignada || '').trim().slice(0, 140);
+        }
+        if (rawUpdates.notasTradeMarketing !== undefined) {
+          sanitizedUpdates.notasTradeMarketing = String(rawUpdates.notasTradeMarketing || '').trim().slice(0, 600);
+        }
+        if (rawUpdates.resultado !== undefined && typeof rawUpdates.resultado === 'object') {
+          sanitizedUpdates.resultado = rawUpdates.resultado;
+        }
+
+        if (Object.keys(sanitizedUpdates).length === 0) {
+          return res.status(400).json({
+            success: false,
+            code: 'EMPTY_BRIDGE_UPDATE',
+            error: 'No se recibieron campos de seguimiento válidos para actualizar.'
+          });
+        }
+
+        let existingRecord: any = degustacionesMemoryStore.get(cleanId) || null;
+        if (tradeSupabase) {
+          try {
+            const { data: supaRow } = await tradeSupabase
+              .from('degustaciones')
+              .select('*')
+              .eq('id', cleanId)
+              .maybeSingle();
+            if (supaRow) {
+              existingRecord = normalizeDegustacionRecord(supaRow, normalizeSucursal(supaRow.sucursal) || 'OCCIDENTE');
+            }
+          } catch (_) {}
+        }
+
+        if (!existingRecord) {
+          return res.status(404).json({
+            success: false,
+            code: 'DEGUSTACION_NOT_FOUND',
+            error: `La degustación ${cleanId} no existe en Planificador FDV.`
+          });
+        }
+
+        const targetSucursal: Sucursal = normalizeSucursal(existingRecord.sucursal) || 'OCCIDENTE';
+        const mergedRecord = normalizeDegustacionRecord(
+          {
+            ...existingRecord,
+            ...sanitizedUpdates,
+            id: cleanId,
+            sucursal: targetSucursal
+          },
+          targetSucursal
+        );
+
+        if (tradeSupabase) {
+          const supaUpdate: any = { updated_at: new Date().toISOString() };
+          if (sanitizedUpdates.estado !== undefined) supaUpdate.estado = sanitizedUpdates.estado;
+          if (sanitizedUpdates.promotoraAsignada !== undefined) supaUpdate.promotora_asignada = sanitizedUpdates.promotoraAsignada;
+          if (sanitizedUpdates.notasTradeMarketing !== undefined) supaUpdate.notas_trade_marketing = sanitizedUpdates.notasTradeMarketing;
+          if (sanitizedUpdates.resultado !== undefined) supaUpdate.resultado = sanitizedUpdates.resultado;
+
+          const { error: supaErr } = await tradeSupabase
+            .from('degustaciones')
+            .update(supaUpdate)
+            .eq('id', cleanId);
+          if (supaErr) {
+            console.warn("[TRADE BRIDGE] Error actualizando degustación en Supabase:", supaErr.message);
+          }
+        }
+
+        degustacionesMemoryStore.set(cleanId, mergedRecord);
+        invalidateDegustacionesReadCache();
+        completedDegustacionIdempotency.delete(`${targetSucursal}::${cleanId}`);
+
+        const syncSummary = await syncToGerenciaDirect(mergedRecord);
+        res.setHeader('X-Trade-Bridge', 'active');
+        return res.json({
+          success: true,
+          bridge: true,
+          id: cleanId,
+          sucursal: targetSucursal,
+          updated: sanitizedUpdates,
+          data: mergedRecord,
+          sync: syncSummary
+        });
+      } catch (err: any) {
+        console.error("[TRADE BRIDGE] Error updating degustacion:", err);
+        return res.status(500).json({ success: false, error: "Error al actualizar degustacion", details: err?.message });
       }
-
-      degustacionesMemoryStore.set(id, mergedRecord);
-      completedDegustacionIdempotency.delete(`${targetSucursal}::${id}`);
-
-      const syncSummary = await syncToGerenciaDirect(mergedRecord);
-      syncToGoogleScript(mergedRecord).catch(() => {});
-
-      res.json({ success: true, id, sucursal: targetSucursal, updated: updates, data: mergedRecord, sync: syncSummary });
-    } catch (err: any) {
-      console.error("Error updating degustacion via API:", err);
-      res.status(500).json({ success: false, error: "Error al actualizar degustacion", details: err?.message });
     }
+
+    // 2. Ruta estándar autenticada por JWT de la aplicación FDV
+    return authenticateToken(req, res, async () => {
+      try {
+        const scope = resolveRequestSucursalScope(req);
+        if (!scope.ok) {
+          return res.status(scope.status).json({ success: false, code: scope.code, error: scope.error });
+        }
+
+        const { id } = req.params;
+        const updates = req.body || {};
+
+        const scopedClient = getScopedTradeClient(tradeSupabaseCfg, {
+          username: req.user.username,
+          role: scope.role,
+          vendorId: String(req.user.vendorId || ''),
+          sucursal: scope.sucursal
+        });
+
+        let existingRecord: any = degustacionesMemoryStore.get(id) || null;
+        if (scopedClient) {
+          try {
+            const { data: supaRow } = await scopedClient.from('degustaciones').select('*').eq('id', id).maybeSingle();
+            if (supaRow) {
+              existingRecord = normalizeDegustacionRecord(supaRow, normalizeSucursal(supaRow.sucursal) || 'OCCIDENTE');
+            }
+          } catch (_) {}
+        }
+
+        if (existingRecord) {
+          const existingSuc = normalizeSucursal(existingRecord.sucursal) || 'OCCIDENTE';
+          if (scope.role !== 'ADMIN' && existingSuc !== scope.sucursal) {
+            return res.status(403).json({
+              success: false,
+              code: 'CROSS_BRANCH_ACCESS_DENIED',
+              error: `No tienes permisos para modificar una degustación de la sucursal ${existingSuc}.`
+            });
+          }
+        }
+
+        const targetSucursal: Sucursal =
+          (existingRecord && normalizeSucursal(existingRecord.sucursal)) || scope.sucursal;
+
+        const mergedRecord = normalizeDegustacionRecord(
+          {
+            ...(existingRecord || {}),
+            ...updates,
+            id,
+            sucursal: targetSucursal
+          },
+          targetSucursal
+        );
+
+        if (scopedClient) {
+          const supaUpdate: any = { updated_at: new Date().toISOString(), sucursal: targetSucursal };
+          if (updates.clienteNombre !== undefined) supaUpdate.cliente_nombre = updates.clienteNombre;
+          if (updates.vendedorNombre !== undefined) supaUpdate.vendedor_nombre = updates.vendedorNombre;
+          if (updates.estado !== undefined) supaUpdate.estado = updates.estado;
+          if (updates.notasTradeMarketing !== undefined) supaUpdate.notas_trade_marketing = updates.notasTradeMarketing;
+          if (updates.promotoraAsignada !== undefined) supaUpdate.promotora_asignada = updates.promotoraAsignada;
+          if (updates.resultado !== undefined) supaUpdate.resultado = updates.resultado;
+          if (updates.kilosEstimados !== undefined) supaUpdate.kilos_estimados = Number(updates.kilosEstimados) || 0;
+          if (updates.personasEstimadas !== undefined) supaUpdate.personas_estimadas = Number(updates.personasEstimadas) || 0;
+          if (updates.observaciones !== undefined) supaUpdate.observaciones = updates.observaciones;
+
+          let updateQuery = scopedClient.from('degustaciones').update(supaUpdate).eq('id', id).eq('sucursal', targetSucursal);
+          const { error: supaErr } = await updateQuery;
+          if (
+            supaErr &&
+            !tradeSupabaseCfg.strictSucursalColumn &&
+            targetSucursal === 'OCCIDENTE' &&
+            /sucursal|PGRST204|42703/i.test(String(supaErr.message || supaErr.code || ''))
+          ) {
+            delete supaUpdate.sucursal;
+            await scopedClient.from('degustaciones').update(supaUpdate).eq('id', id);
+          } else if (supaErr) {
+            console.warn("[SUPABASE] Error actualizando degustación:", supaErr.message);
+          }
+        }
+
+        degustacionesMemoryStore.set(id, mergedRecord);
+        invalidateDegustacionesReadCache();
+        completedDegustacionIdempotency.delete(`${targetSucursal}::${id}`);
+
+        const syncSummary = await syncToGerenciaDirect(mergedRecord);
+
+        res.json({ success: true, id, sucursal: targetSucursal, updated: updates, data: mergedRecord, sync: syncSummary });
+      } catch (err: any) {
+        console.error("Error updating degustacion via API:", err);
+        res.status(500).json({ success: false, error: "Error al actualizar degustacion", details: err?.message });
+      }
+    });
   });
 
   app.delete("/api/degustaciones/:id", authenticateToken, async (req: any, res: any) => {
@@ -2328,6 +2932,9 @@ async function startServer() {
 
       degustacionesMemoryStore.delete(cleanId);
       degustacionesMemoryStore.delete(id);
+      tradeSyncOutbox.delete(cleanId);
+      tradeSyncOutbox.delete(id);
+      invalidateDegustacionesReadCache();
       for (const [k, v] of completedDegustacionIdempotency.entries()) {
         if (k === id || k === cleanId || k.endsWith(`::${cleanId}`) || v.record?.id === cleanId) {
           completedDegustacionIdempotency.delete(k);

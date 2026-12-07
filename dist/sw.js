@@ -1,4 +1,4 @@
-const APP_BUILD_ID = '20261207T194515Z-78a97e';
+const APP_BUILD_ID = '20261207T203220Z-ed88a9';
 const SHARE_CACHE_NAME = 'fdv-whatsapp-share-v1';
 const SHARED_RECEIPT_KEY = '/__shared_whatsapp_receipt__';
 const SHARED_META_KEY = '/__shared_whatsapp_meta__';

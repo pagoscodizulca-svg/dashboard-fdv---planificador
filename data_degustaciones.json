@@ -1,6 +1,26 @@
 [
   {
+    "id": "DEG-deg-mwnxqp2u-39dj",
+    "sucursal": "OCCIDENTE",
+    "date": "26/11/2026",
+    "time": "09:00 AM - 01:00 PM",
+    "activity": "Degustación ESPALDA, MORTADELA - Solicitada por SARAH REYES",
+    "product": "ESPALDA, MORTADELA",
+    "promoter": "POR ASIGNAR (Trade Marketing)",
+    "promoterRole": "Impulsadora",
+    "client": "ABASTOS, VIVERES Y CHARCUTERIA LA FE, C.A.",
+    "zone": "SARAH REYES",
+    "vendedor": "SARAH REYES",
+    "source": "vendedor_app",
+    "status": "scheduled",
+    "delivered": 0,
+    "target": 150,
+    "acceptanceRate": 0,
+    "comments": "Contacto en tienda: PRUEBA (pRUEBA). PRUEBAAA"
+  },
+  {
     "id": "DEG-deg-mvzofsee-b700",
+    "sucursal": "OCCIDENTE",
     "date": "06/11/2026",
     "time": "09:00 AM - 01:00 PM",
     "activity": "Degustación ARROZ CON LECHE - Solicitada por SAIRÚ VALLES",
@@ -19,6 +39,7 @@
   },
   {
     "id": "DEG-deg-mvzol2qs-z9cs",
+    "sucursal": "OCCIDENTE",
     "date": "06/11/2026",
     "time": "09:00 AM - 01:00 PM",
     "activity": "Degustación ARROZ CON LECHE - Solicitada por SAIRÚ VALLES",
@@ -37,6 +58,7 @@
   },
   {
     "id": "DEG-deg-mvzootb9-j2gs",
+    "sucursal": "OCCIDENTE",
     "date": "06/11/2026",
     "time": "09:00 AM - 01:00 PM",
     "activity": "Degustación ARROZ CON LECHE - Solicitada por SAIRÚ VALLES",
@@ -55,6 +77,7 @@
   },
   {
     "id": "DEG-deg-mvzod376-3xzu",
+    "sucursal": "OCCIDENTE",
     "date": "06/11/2026",
     "time": "09:00 AM - 01:00 PM",
     "activity": "Degustación MORTADELA - Solicitada por SAIRÚ VALLES",
@@ -73,6 +96,7 @@
   },
   {
     "id": "DEG-deg-mvzoac59-qype",
+    "sucursal": "OCCIDENTE",
     "date": "06/11/2026",
     "time": "02:00 PM - 07:00 PM",
     "activity": "Degustación ARROZ CON LECHE - Solicitada por SAIRÚ VALLES",
@@ -91,6 +115,7 @@
   },
   {
     "id": "DEG-deg-mvfpuoa4-21iz",
+    "sucursal": "OCCIDENTE",
     "date": "23/10/2026",
     "time": "09:00 AM - 01:00 PM",
     "activity": "Degustación MORTADELA - Solicitada por SAIRÚ VALLES",
@@ -109,6 +134,7 @@
   },
   {
     "id": "DEG-deg-mvfpo9po-psqi",
+    "sucursal": "OCCIDENTE",
     "date": "23/10/2026",
     "time": "09:00 AM - 01:00 PM",
     "activity": "Degustación MORTADELA - Solicitada por SAIRÚ VALLES",
@@ -127,6 +153,7 @@
   },
   {
     "id": "DEG-deg-mvfpl9hk-0zi3",
+    "sucursal": "OCCIDENTE",
     "date": "23/10/2026",
     "time": "02:00 PM - 07:00 PM",
     "activity": "Degustación ARROZ CON LECHE - Solicitada por SAIRÚ VALLES",
@@ -145,6 +172,7 @@
   },
   {
     "id": "DEG-deg-mvfprsas-1vzr",
+    "sucursal": "OCCIDENTE",
     "date": "22/10/2026",
     "time": "09:00 AM - 01:00 PM",
     "activity": "Degustación MORTADELA - Solicitada por SAIRÚ VALLES",
@@ -163,6 +191,7 @@
   },
   {
     "id": "DEG-deg-mvfozm9u-z2kg",
+    "sucursal": "OCCIDENTE",
     "date": "22/10/2026",
     "time": "02:00 PM - 07:00 PM",
     "activity": "Degustación ARROZ CON LECHE - Solicitada por SAIRÚ VALLES",
@@ -181,6 +210,7 @@
   },
   {
     "id": "DEG-deg-mv5dz7m6-z3jf",
+    "sucursal": "OCCIDENTE",
     "date": "17/10/2026",
     "time": "09:00 AM - 01:00 PM",
     "activity": "Degustación MORTADELA - Solicitada por MARIANA CHACÍN",
@@ -199,6 +229,7 @@
   },
   {
     "id": "DEG-deg-mv5e0ab0-lb79",
+    "sucursal": "OCCIDENTE",
     "date": "17/10/2026",
     "time": "09:00 AM - 01:00 PM",
     "activity": "Degustación MORTADELA - Solicitada por MARIANA CHACÍN",
@@ -217,6 +248,7 @@
   },
   {
     "id": "DEG-deg-mv5dyd1g-c38c",
+    "sucursal": "OCCIDENTE",
     "date": "17/10/2026",
     "time": "02:00 PM - 07:00 PM",
     "activity": "Degustación MORTADELA - Solicitada por MARIANA CHACÍN",
@@ -235,6 +267,7 @@
   },
   {
     "id": "DEG-deg-mv5dq1ig-kg1z",
+    "sucursal": "OCCIDENTE",
     "date": "16/10/2026",
     "time": "09:00 AM - 01:00 PM",
     "activity": "Degustación MORTADELA, ESTANDAR - Solicitada por CARLOS FUENMAYOR",
@@ -253,6 +286,7 @@
   },
   {
     "id": "DEG-deg-mv5dx6c0-8hch",
+    "sucursal": "OCCIDENTE",
     "date": "16/10/2026",
     "time": "02:00 PM - 07:00 PM",
     "activity": "Degustación MORTADELA - Solicitada por MARIANA CHACÍN",
@@ -271,6 +305,7 @@
   },
   {
     "id": "DEG-deg-mv5dvzbd-owbd",
+    "sucursal": "OCCIDENTE",
     "date": "16/10/2026",
     "time": "02:00 PM - 07:00 PM",
     "activity": "Degustación MORTADELA - Solicitada por MARIANA CHACÍN",
@@ -289,6 +324,7 @@
   },
   {
     "id": "DEG-deg-mv5byjs0-royj",
+    "sucursal": "OCCIDENTE",
     "date": "15/10/2026",
     "time": "09:00 AM - 01:00 PM",
     "activity": "Degustación ARROZ CON LECHE - Solicitada por MARÍA BRICEÑO",
@@ -307,6 +343,7 @@
   },
   {
     "id": "DEG-deg-mv5dovja-mu66",
+    "sucursal": "OCCIDENTE",
     "date": "15/10/2026",
     "time": "09:00 AM - 01:00 PM",
     "activity": "Degustación ESPALDA, MORTADELA - Solicitada por MARIANA CHACÍN",
@@ -325,6 +362,7 @@
   },
   {
     "id": "DEG-deg-mv59wkkt-7g9p",
+    "sucursal": "OCCIDENTE",
     "date": "15/10/2026",
     "time": "04:00 PM - 07:00 PM",
     "activity": "Degustación MORTADELA - Solicitada por JUAN HERNÁNDEZ",
@@ -343,6 +381,7 @@
   },
   {
     "id": "DEG-deg-mv59u9ou-vimg",
+    "sucursal": "OCCIDENTE",
     "date": "15/10/2026",
     "time": "04:00 PM - 07:00 PM",
     "activity": "Degustación MORTADELA - Solicitada por JUAN HERNÁNDEZ",
@@ -361,6 +400,7 @@
   },
   {
     "id": "DEG-deg-mv5dr0nf-eck4",
+    "sucursal": "OCCIDENTE",
     "date": "15/10/2026",
     "time": "02:00 PM - 07:00 PM",
     "activity": "Degustación MORTADELA, AHUMADO - Solicitada por MARIANA CHACÍN",
@@ -379,6 +419,7 @@
   },
   {
     "id": "DEG-deg-mv5dsiix-1lqn",
+    "sucursal": "OCCIDENTE",
     "date": "15/10/2026",
     "time": "02:00 PM - 07:00 PM",
     "activity": "Degustación MORTADELA, AHUMADO - Solicitada por MARIANA CHACÍN",
@@ -397,6 +438,7 @@
   },
   {
     "id": "DEG-deg-muvcd15e-i0p3",
+    "sucursal": "OCCIDENTE",
     "date": "10/10/2026",
     "time": "09:00 AM - 01:00 PM",
     "activity": "Degustación ESTANDAR, MORTADELA - Solicitada por CARLOS FUENMAYOR",
@@ -415,6 +457,7 @@
   },
   {
     "id": "DEG-deg-muvc970t-j8js",
+    "sucursal": "OCCIDENTE",
     "date": "10/10/2026",
     "time": "09:00 AM - 01:00 PM",
     "activity": "Degustación ARROZ CON LECHE - Solicitada por CARLOS FUENMAYOR",
@@ -433,6 +476,7 @@
   },
   {
     "id": "DEG-deg-muvce2e7-mhak",
+    "sucursal": "OCCIDENTE",
     "date": "10/10/2026",
     "time": "09:00 AM - 01:00 PM",
     "activity": "Degustación MORTADELA, SUPERIOR - Solicitada por CARLOS FUENMAYOR",
@@ -451,6 +495,7 @@
   },
   {
     "id": "DEG-deg-muva220m-08ih",
+    "sucursal": "OCCIDENTE",
     "date": "10/10/2026",
     "time": "09:00 AM - 01:00 PM",
     "activity": "Degustación MORTADELA - Solicitada por MARÍA BRICEÑO",
@@ -469,6 +514,7 @@
   },
   {
     "id": "DEG-deg-muvd7v69-u4ku",
+    "sucursal": "OCCIDENTE",
     "date": "10/10/2026",
     "time": "09:00 AM - 01:00 PM",
     "activity": "Degustación MORTADELA - Solicitada por MARIANA CHACÍN",
@@ -487,6 +533,7 @@
   },
   {
     "id": "DEG-deg-muvcbbfg-l0e0",
+    "sucursal": "OCCIDENTE",
     "date": "10/10/2026",
     "time": "02:00 PM - 07:00 PM",
     "activity": "Degustación ARROZ CON LECHE - Solicitada por HERNÁN PAZ",
@@ -505,6 +552,7 @@
   },
   {
     "id": "DEG-deg-muvc5i9d-hz21",
+    "sucursal": "OCCIDENTE",
     "date": "10/10/2026",
     "time": "02:00 PM - 07:00 PM",
     "activity": "Degustación MORTADELA, ESTANDAR - Solicitada por OSWALDO CHURIÓN",
@@ -523,6 +571,7 @@
   },
   {
     "id": "DEG-deg-muva4u2u-nta3",
+    "sucursal": "OCCIDENTE",
     "date": "10/10/2026",
     "time": "02:00 PM - 07:00 PM",
     "activity": "Degustación MORTADELA, AHUMADO - Solicitada por OSWALDO CHURIÓN",
@@ -541,6 +590,7 @@
   },
   {
     "id": "DEG-deg-muvcb7lc-xeon",
+    "sucursal": "OCCIDENTE",
     "date": "09/10/2026",
     "time": "09:00 AM - 01:00 PM",
     "activity": "Degustación ESTANDAR, MORTADELA - Solicitada por CARLOS FUENMAYOR",
@@ -559,6 +609,7 @@
   },
   {
     "id": "DEG-deg-muv7onr5-15pf",
+    "sucursal": "OCCIDENTE",
     "date": "09/10/2026",
     "time": "09:00 AM - 01:00 PM",
     "activity": "Degustación MORTADELA - Solicitada por SAIRÚ VALLES",
@@ -577,6 +628,7 @@
   },
   {
     "id": "DEG-deg-muvc7wdd-l954",
+    "sucursal": "OCCIDENTE",
     "date": "09/10/2026",
     "time": "02:00 PM - 07:00 PM",
     "activity": "Degustación MORTADELA, ESTANDAR - Solicitada por CARLOS FUENMAYOR",
@@ -595,6 +647,7 @@
   },
   {
     "id": "DEG-deg-muvc52zj-mjpk",
+    "sucursal": "OCCIDENTE",
     "date": "09/10/2026",
     "time": "02:00 PM - 07:00 PM",
     "activity": "Degustación AHUMADO, ARROZ CON LECHE - Solicitada por HERNÁN PAZ",
@@ -613,6 +666,7 @@
   },
   {
     "id": "DEG-deg-muvahcji-7ols",
+    "sucursal": "OCCIDENTE",
     "date": "09/10/2026",
     "time": "05:00 PM - 08:00 PM",
     "activity": "Degustación ARROZ CON LECHE - Solicitada por MARÍA BRICEÑO",
@@ -631,6 +685,7 @@
   },
   {
     "id": "DEG-deg-muv8vqcv-1ak0",
+    "sucursal": "OCCIDENTE",
     "date": "09/10/2026",
     "time": "05:00 PM - 08:00 PM",
     "activity": "Degustación ESPALDA - Solicitada por MARÍA BRICEÑO",
@@ -649,6 +704,7 @@
   },
   {
     "id": "DEG-deg-muvdc1je-yjgd",
+    "sucursal": "OCCIDENTE",
     "date": "09/10/2026",
     "time": "02:00 PM - 07:00 PM",
     "activity": "Degustación MORTADELA - Solicitada por MARIANA CHACÍN",
@@ -667,6 +723,7 @@
   },
   {
     "id": "DEG-deg-muvca4r1-vmfe",
+    "sucursal": "OCCIDENTE",
     "date": "09/10/2026",
     "time": "02:00 PM - 07:00 PM",
     "activity": "Degustación MORTADELA, ESTANDAR - Solicitada por OSWALDO CHURIÓN",
@@ -685,6 +742,7 @@
   },
   {
     "id": "DEG-deg-muv7sc2i-9bgr",
+    "sucursal": "OCCIDENTE",
     "date": "09/10/2026",
     "time": "02:00 PM - 07:00 PM",
     "activity": "Degustación MORTADELA - Solicitada por SAIRÚ VALLES",
@@ -703,6 +761,7 @@
   },
   {
     "id": "DEG-deg-muvc8cy7-gned",
+    "sucursal": "OCCIDENTE",
     "date": "09/10/2026",
     "time": "02:00 PM - 07:00 PM",
     "activity": "Degustación MORTADELA - Solicitada por SAIRÚ VALLES",
@@ -721,6 +780,7 @@
   },
   {
     "id": "DEG-deg-muveyeuj-n29s",
+    "sucursal": "OCCIDENTE",
     "date": "09/10/2026",
     "time": "02:00 PM - 07:00 PM",
     "activity": "Degustación ARROZ CON LECHE - Solicitada por SAIRÚ VALLES",
@@ -739,6 +799,7 @@
   },
   {
     "id": "DEG-deg-muvc8g9u-62w5",
+    "sucursal": "OCCIDENTE",
     "date": "08/10/2026",
     "time": "09:00 AM - 01:00 PM",
     "activity": "Degustación AHUMADO - Solicitada por HERNÁN PAZ",
@@ -757,6 +818,7 @@
   },
   {
     "id": "DEG-deg-muvc386b-s054",
+    "sucursal": "OCCIDENTE",
     "date": "08/10/2026",
     "time": "09:00 AM - 01:00 PM",
     "activity": "Degustación ARROZ CON LECHE - Solicitada por HERNÁN PAZ",
@@ -775,6 +837,7 @@
   },
   {
     "id": "DEG-deg-murfx3fa-oc64",
+    "sucursal": "OCCIDENTE",
     "date": "08/10/2026",
     "time": "09:00 AM - 01:00 PM",
     "activity": "Degustación MORTADELA - Solicitada por HERNÁN PAZ",
@@ -793,6 +856,7 @@
   },
   {
     "id": "DEG-deg-muvc3qcn-feui",
+    "sucursal": "OCCIDENTE",
     "date": "08/10/2026",
     "time": "09:00 AM - 01:00 PM",
     "activity": "Degustación MORTADELA, ESTANDAR - Solicitada por OSWALDO CHURIÓN",
@@ -811,6 +875,7 @@
   },
   {
     "id": "DEG-deg-muvc8546-3ui1",
+    "sucursal": "OCCIDENTE",
     "date": "08/10/2026",
     "time": "09:00 AM - 01:00 PM",
     "activity": "Degustación MORTADELA - Solicitada por OSWALDO CHURIÓN",
@@ -829,6 +894,7 @@
   },
   {
     "id": "DEG-deg-muvb8p40-lgdx",
+    "sucursal": "OCCIDENTE",
     "date": "08/10/2026",
     "time": "04:00PM - 07:00 PM",
     "activity": "Degustación MORTADELA - Solicitada por JUAN HERNÁNDEZ",
@@ -847,6 +913,7 @@
   },
   {
     "id": "DEG-deg-muvb70vm-mlhn",
+    "sucursal": "OCCIDENTE",
     "date": "08/10/2026",
     "time": "04:00PM - 07:00 PM",
     "activity": "Degustación MORTADELA - Solicitada por JUAN HERNÁNDEZ",
@@ -865,6 +932,7 @@
   },
   {
     "id": "DEG-deg-muv8t2ki-lp1e",
+    "sucursal": "OCCIDENTE",
     "date": "08/10/2026",
     "time": "06:00 PM - 08:00 PM",
     "activity": "Degustación ARROZ CON LECHE - Solicitada por MARÍA BRICEÑO",
@@ -883,6 +951,7 @@
   },
   {
     "id": "DEG-deg-muv73qv4-r2b1",
+    "sucursal": "OCCIDENTE",
     "date": "08/10/2026",
     "time": "02:00 PM - 07:00 PM",
     "activity": "Degustación MORTADELA - Solicitada por SAIRÚ VALLES",

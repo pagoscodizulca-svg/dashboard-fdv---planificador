@@ -782,10 +782,13 @@ export const DegustacionesTab: React.FC<DegustacionesTabProps> = ({
     setSyncStatusMsg(null);
     try {
       const res = await syncAllDegustacionesToGerencia(branchScopedDegustaciones, effectiveSucursal);
-      setSyncStatusMsg(`Sincronización (${effectiveSucursal}) con Gerencia completada: ${res.success} enviadas (${res.failed} errores).`);
+      const retryNote = res.queuedForRetry && res.queuedForRetry > 0
+        ? ` · ${res.queuedForRetry} en reintento automático`
+        : '';
+      setSyncStatusMsg(`Sincronización (${effectiveSucursal}) con Trade Marketing completada: ${res.success} confirmadas (${res.failed} con incidencias${retryNote}).`);
       setTimeout(() => setSyncStatusMsg(null), 6000);
     } catch (err: any) {
-      setSyncStatusMsg(`Error al sincronizar con Gerencia: ${err?.message || 'Error de red'}`);
+      setSyncStatusMsg(`Error al sincronizar con Trade Marketing: ${err?.message || 'Error de red'}`);
       setTimeout(() => setSyncStatusMsg(null), 6000);
     } finally {
       setIsSyncingGerencia(false);

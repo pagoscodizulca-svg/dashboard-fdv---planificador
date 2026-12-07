@@ -463,7 +463,6 @@ export function buildGerenciaSurveyPayload(degustacion: Degustacion) {
 
   return {
     type: 'Degustacion',
-    ...(normSucursal ? { sucursal: normSucursal } : {}),
     date: degustacion.fecha || new Date().toISOString().split('T')[0],
     store: degustacion.clienteNombre,
     promoter: promoterAssigned || degustacion.vendedorNombre || 'Vendedor',
@@ -529,7 +528,7 @@ export async function syncToGerenciaDashboard(degustacion: Degustacion): Promise
   try {
     const tradeItem = buildTradeMarketingItem(degustacion);
     const surveyPayload = buildGerenciaSurveyPayload(degustacion);
-    const targetTradeUrl = GERENCIA_TRADE_API_URL || 'https://trade-marketing-qi6j.onrender.com/api/degustaciones';
+    const targetTradeUrl = GERENCIA_TRADE_API_URL || 'https://codizulca-dashboard-4.onrender.com/api/degustaciones';
 
     const [renderOk, uterioOk, nudltOk] = await Promise.all([
       fetch(targetTradeUrl, {
@@ -554,7 +553,7 @@ export async function deleteFromGerenciaDashboard(id: string): Promise<boolean> 
   try {
     const cleanId = String(id).replace(/^DEG-/, '');
     const degId = `DEG-${cleanId}`;
-    const targetTradeUrl = GERENCIA_TRADE_API_URL || 'https://trade-marketing-qi6j.onrender.com/api/degustaciones';
+    const targetTradeUrl = GERENCIA_TRADE_API_URL || 'https://codizulca-dashboard-4.onrender.com/api/degustaciones';
 
     const [renderDel, uterioDel, nudltDel] = await Promise.all([
       fetch(`${targetTradeUrl}/${encodeURIComponent(degId)}`, { method: 'DELETE' })
@@ -594,7 +593,7 @@ export async function deleteFromGerenciaDashboard(id: string): Promise<boolean> 
 export async function syncAllDegustacionesToGerencia(
   degustaciones: Degustacion[],
   activeSucursal?: Sucursal | null
-): Promise<{ success: number; failed: number }> {
+): Promise<{ success: number; failed: number; queuedForRetry?: number }> {
   const branch = resolveActiveCacheSucursal(activeSucursal);
   try {
     const res = await fetch('/api/degustaciones/sync-gerencia', {
@@ -607,7 +606,11 @@ export async function syncAllDegustacionesToGerencia(
     });
     if (res.ok) {
       const data = await res.json();
-      return { success: data.total || data.synced || degustaciones.length, failed: 0 };
+      return {
+        success: typeof data.synced === 'number' ? data.synced : (data.total || degustaciones.length),
+        failed: typeof data.failed === 'number' ? data.failed : 0,
+        queuedForRetry: typeof data.queuedForRetry === 'number' ? data.queuedForRetry : 0
+      };
     }
   } catch (err) {
     console.warn('[TRADE SYNC] Fallback a sincronización cliente directa:', err);
