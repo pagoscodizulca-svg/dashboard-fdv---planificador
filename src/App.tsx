@@ -1,12 +1,10 @@
 import React, { useEffect, useState, useMemo, useCallback, useRef, Suspense, lazy } from 'react';
-import { Role, Sucursal, VolumenData, ActivacionData } from './types';
+import { Role, Sucursal } from './types';
 import {
   DEFAULT_SHEETS_CACHE_TTL_MS,
   SHEETS_AUTO_REFRESH_INTERVAL_MS,
   MANUAL_SYNC_COOLDOWN_MS,
-  fetchVolumenData,
   fetchActivacionData,
-  fetchMetasActivacion,
   triggerSheetsSync,
   clearSheetsCache,
   getCachedSheetsSnapshot,
@@ -14,7 +12,7 @@ import {
   SheetsSyncMeta
 } from './services/googleSheetsService';
 import { Lock, User as UserIcon, AlertCircle, ShieldCheck, Building2 } from 'lucide-react';
-import { Target, Package, Users, UserCircle, ScanText, ChevronDown, LogOut, Activity, Route, Sparkles, ShoppingCart, Database } from 'lucide-react';
+import { UserCircle, ScanText, ChevronDown, LogOut, Activity, Route, Sparkles, ShoppingCart, Database } from 'lucide-react';
 import { supabase, hasValidSupabaseConfig } from './lib/supabase';
 import {
   verifyServerSession,
@@ -107,16 +105,12 @@ class TabErrorBoundary extends React.Component<
 }
 
 const RecorridoMes = lazyWithRetry(() => import('./components/RecorridoMes').then(m => ({ default: m.RecorridoMes })), 'RecorridoMes');
-const ActivacionRubro = lazyWithRetry(() => import('./components/ActivacionRubro').then(m => ({ default: m.ActivacionRubro })), 'ActivacionRubro');
-const VolumenTab = lazyWithRetry(() => import('./components/VolumenTab').then(m => ({ default: m.VolumenTab })), 'VolumenTab');
-const ActivacionClientes = lazyWithRetry(() => import('./components/ActivacionClientes').then(m => ({ default: m.ActivacionClientes })), 'ActivacionClientes');
-const HistorialSection = lazyWithRetry(() => import('./components/HistorialPanel').then(m => ({ default: m.HistorialSection })), 'HistorialSection');
 const CobrosOCR = lazyWithRetry(() => import('./components/CobrosOCR').then(m => ({ default: m.CobrosOCR })), 'CobrosOCR');
 const TrazabilidadTab = lazyWithRetry(() => import('./components/TrazabilidadTab').then(m => ({ default: m.TrazabilidadTab })), 'TrazabilidadTab');
 const ActualizarMaestra = lazyWithRetry(() => import('./components/ActualizarMaestra').then(m => ({ default: m.ActualizarMaestra })), 'ActualizarMaestra');
 const DegustacionesTab = lazyWithRetry(() => import('./components/DegustacionesTab').then(m => ({ default: m.DegustacionesTab })), 'DegustacionesTab');
 
-type TabId = 'ACTIVACION_RUBRO' | 'VOLUMEN' | 'ACTIVACION_CLIENTES' | 'COBROS_OCR' | 'DEGUSTACIONES' | 'ALKOSTO' | 'TRAZABILIDAD' | 'MAESTRA';
+type TabId = 'COBROS_OCR' | 'DEGUSTACIONES' | 'ALKOSTO' | 'TRAZABILIDAD' | 'MAESTRA';
 
 const isLegacyEnrutadorUrl = (): boolean => {
   if (typeof window === 'undefined') return false;
@@ -196,14 +190,10 @@ export default function App() {
   });
 
   const [pendingWhatsAppShare, setPendingWhatsAppShare] = useState<boolean>(() => isIncomingWhatsAppShare());
-  const [activeTab, setActiveTab] = useState<TabId>(() =>
-    isIncomingWhatsAppShare() ? 'COBROS_OCR' : 'ACTIVACION_RUBRO'
-  );
+  const [activeTab, setActiveTab] = useState<TabId>('COBROS_OCR');
   const [isTabDropdownOpen, setIsTabDropdownOpen] = useState(false);
   
-  const [volumenData, setVolumenData] = useState<VolumenData[]>([]);
   const [activacionData, setActivacionData] = useState<any[]>([]);
-  const [metasActivacion, setMetasActivacion] = useState<any[]>([]);
   const [degustacionesList, setDegustacionesList] = useState<Degustacion[]>([]);
   const [catalogVersion, setCatalogVersion] = useState<number>(0);
   const [loading, setLoading] = useState(false);
@@ -244,7 +234,7 @@ export default function App() {
         try {
           window.history.replaceState(null, '', '/');
         } catch {}
-        setActiveTab('ACTIVACION_RUBRO');
+        setActiveTab('COBROS_OCR');
         return;
       }
       if (window.location.hash === '#cobros' || isIncomingWhatsAppShare()) {
@@ -256,7 +246,7 @@ export default function App() {
       try {
         window.history.replaceState(null, '', '/');
       } catch {}
-      setActiveTab('ACTIVACION_RUBRO');
+      setActiveTab('COBROS_OCR');
     }
     if ('serviceWorker' in navigator) {
       navigator.serviceWorker.addEventListener('message', onSwMessage);
@@ -441,21 +431,18 @@ export default function App() {
       ? `SUPERVISOR:${loggedInVendor}`
       : (loggedInVendor || undefined);
 
-    // Estrategia Stale-While-Revalidate (SWR) Zero-Flicker:
-    // 1. Pintar al instante desde caché vigente (0 ms) sin mostrar spinners bloqueantes durante auto-refrescos
+    // Estrategia Stale-While-Revalidate (SWR) Zero-Flicker para la cartera de clientes usada en Cobros y Degustaciones
     const swrSnapshot = getCachedSheetsSnapshot(targetVendor);
     if (swrSnapshot.hasCache) {
-      setVolumenData((prev) => (prev.length === 0 ? swrSnapshot.volumen : prev));
       setActivacionData((prev) => (prev.length === 0 ? swrSnapshot.activacion : prev));
-      setMetasActivacion((prev) => (prev.length === 0 ? swrSnapshot.metas : prev));
       if (swrSnapshot.lastSyncAt) {
         setLastSyncAt((prev) => prev || swrSnapshot.lastSyncAt);
       }
     } else if (showLoader && mode === 'initial') {
-      setLoading(true);
+      setLoading(false);
     }
 
-    // 2. Revalidar silenciosamente contra el servidor (TTL 55s en caché centralizada) con AbortSignal
+    // 2. Revalidar silenciosamente cartera activa de clientes contra el servidor
     if (mode === 'manual') {
       setIsManualSyncing(true);
     } else {
@@ -464,22 +451,19 @@ export default function App() {
 
     const effectiveTtlMs = typeof customTtlMs === 'number' ? customTtlMs : DEFAULT_SHEETS_CACHE_TTL_MS;
     try {
-      const [vol, act, metas] = await Promise.all([
-        fetchVolumenData({ forceRefresh: force, vendorId: targetVendor, signal: controller.signal, ttlMs: effectiveTtlMs }),
-        fetchActivacionData({ forceRefresh: force, vendorId: targetVendor, signal: controller.signal, ttlMs: effectiveTtlMs }),
-        fetchMetasActivacion({ forceRefresh: force, vendorId: targetVendor, signal: controller.signal, ttlMs: effectiveTtlMs })
-      ]);
+      const act = await fetchActivacionData({
+        forceRefresh: force,
+        vendorId: targetVendor,
+        signal: controller.signal,
+        ttlMs: effectiveTtlMs
+      });
       if (controller.signal.aborted) return;
 
       const latestMeta = getLastSyncMetadata();
       const responseDegraded = Boolean(latestMeta.degraded);
       setIsSyncDegraded(responseDegraded);
 
-      // Last-Known-Good en UI: actualizar siempre con la lectura exacta del Google Sheet cuando no está degradado;
-      // conservar estado previo únicamente si Google Sheets entró en modo degradado y devolvió vacío.
-      setVolumenData((prev) => (vol.length > 0 || !responseDegraded ? vol : prev));
       setActivacionData((prev) => (act.length > 0 || !responseDegraded ? act : prev));
-      setMetasActivacion((prev) => (metas.length > 0 || !responseDegraded ? metas : prev));
 
       if (latestMeta.lastSyncAt) {
         setLastSyncAt(latestMeta.lastSyncAt);
@@ -825,9 +809,11 @@ export default function App() {
           try {
             window.history.replaceState(null, '', '/');
           } catch {}
-          setActiveTab('ACTIVACION_RUBRO');
+          setActiveTab('COBROS_OCR');
           setPermissionNotice(ALKOSTO_ACCESS_DENIED_MESSAGE);
         }
+      } else if (role !== 'COORDINADORA') {
+        setActiveTab('COBROS_OCR');
       }
       setIsLoggedIn(true);
 
@@ -861,9 +847,8 @@ export default function App() {
     setLoggedInVendorId('');
     setActiveVendedorId('');
     setPermissionNotice(null);
-    setVolumenData([]);
     setActivacionData([]);
-    setMetasActivacion([]);
+    setActiveTab('COBROS_OCR');
     setLastSyncAt(null);
     setSyncStatusHint('');
   };
@@ -1041,16 +1026,7 @@ export default function App() {
       : `${currentVendorProfile.displayName} - ${route.label}`;
   }, [userRole, activeVendedorId, currentVendorProfile, allowedDropdownOptions, activeSucursal, catalogVersion]);
 
-  // Filtrado 100% seguro y estricto por ruta y sucursal activa
-  // Nota: las hojas históricas locales (Google Sheets Codizulca) pertenecen a OCCIDENTE salvo que el registro declare sucursal explícita.
-  const filteredVolumen = useMemo(() => {
-    return volumenData.filter(d => {
-      const recordSuc = normalizeSucursal((d as any).sucursal) || 'OCCIDENTE';
-      if (recordSuc !== activeSucursal) return false;
-      return isRouteMatch(d.vendedorId, activeVendedorId, loggedInVendor, userRole, activeSucursal);
-    });
-  }, [volumenData, activeVendedorId, loggedInVendor, userRole, activeSucursal]);
-
+  // Filtrado 100% seguro y estricto de la cartera de clientes por ruta y sucursal activa (para Cobros y Degustaciones)
   const filteredActivacion = useMemo(() => {
     return activacionData.filter(d => {
       const recordSuc = normalizeSucursal((d as any).sucursal) || 'OCCIDENTE';
@@ -1058,39 +1034,6 @@ export default function App() {
       return isRouteMatch(d.vendedorId, activeVendedorId, loggedInVendor, userRole, activeSucursal);
     });
   }, [activacionData, activeVendedorId, loggedInVendor, userRole, activeSucursal]);
-
-  const filteredMetas = useMemo(() => {
-    const branchMetas = metasActivacion.filter(m => {
-      const recordSuc = normalizeSucursal((m as any).sucursal) || 'OCCIDENTE';
-      return recordSuc === activeSucursal;
-    });
-    const exactMatches = branchMetas.filter(m => isRouteMatch(m.vendedorId, activeVendedorId, loggedInVendor, userRole, activeSucursal));
-    if (exactMatches.length > 0) return exactMatches;
-
-    // Si es una vista de supervisor consolidada
-    if (activeVendedorId.startsWith('SUPERVISOR:')) {
-      const supName = activeVendedorId.replace(/^SUPERVISOR:/, '');
-      const supAliases = getSupervisedAliases(supName);
-      if (supAliases.length > 0) {
-        return branchMetas.filter(m => matchesVendorAlias(supAliases, m.vendedorId));
-      }
-    }
-
-    // Si no hay fila exacta para la sub-ruta seleccionada en el grid de metas, asociar con el perfil correspondiente
-    if (userRole === 'VENDEDOR' && currentVendorProfile) {
-      const allAliases = [currentVendorProfile.canonicalUsername, currentVendorProfile.displayName, ...currentVendorProfile.routes.flatMap(r => r.aliases)];
-      return branchMetas.filter(m => matchesVendorAlias(allAliases, m.vendedorId));
-    }
-    if ((userRole === 'ADMIN' || userRole === 'SUPERVISOR' || userRole === 'COORDINADORA') && activeVendedorId !== 'ADMIN' && activeVendedorId !== 'COORDINADORA_ALL') {
-      const rawTarget = activeVendedorId.replace(/^CONSOLIDATED:/, '');
-      const prof = getVendorProfile(rawTarget, activeSucursal);
-      if (prof) {
-        const allAliases = [prof.canonicalUsername, prof.displayName, ...prof.routes.flatMap(r => r.aliases)];
-        return branchMetas.filter(m => matchesVendorAlias(allAliases, m.vendedorId));
-      }
-    }
-    return [];
-  }, [metasActivacion, activeVendedorId, loggedInVendor, userRole, currentVendorProfile, activeSucursal]);
 
   // Cartera de respaldo local de clientes correspondientes a cada vendedor (estrictamente filtrada por activeSucursal;
   // en CENTRO devuelve [] para que DegustacionesTab opere 100% sobre public.clientes filtrados por sucursal en Supabase)
@@ -1100,7 +1043,6 @@ export default function App() {
     }
     const map = new Map<string, any>();
 
-    // 1. Clientes desde Activación
     const baseAct = (userRole === 'ADMIN' || userRole === 'COORDINADORA')
       ? ((activeVendedorId === 'ADMIN' || activeVendedorId === 'COORDINADORA_ALL')
           ? activacionData
@@ -1123,33 +1065,8 @@ export default function App() {
       }
     });
 
-    // 2. Complementar con clientes desde Volumen para asegurar cobertura de toda la cartera
-    const baseVol = (userRole === 'ADMIN' || userRole === 'COORDINADORA')
-      ? ((activeVendedorId === 'ADMIN' || activeVendedorId === 'COORDINADORA_ALL')
-          ? volumenData
-          : volumenData.filter(d => isRouteMatch(d.vendedorId, activeVendedorId, loggedInVendor, userRole, activeSucursal)))
-      : volumenData.filter(d => isRouteMatch(d.vendedorId, 'ALL_MY_ROUTES', loggedInVendor, userRole, activeSucursal));
-
-    (baseVol || []).forEach(v => {
-      if (v && v.cliente) {
-        const recordSuc = normalizeSucursal((v as any).sucursal) || 'OCCIDENTE';
-        if (recordSuc !== activeSucursal) return;
-        const key = String(v.cliente).trim().toUpperCase();
-        if (!map.has(key)) {
-          map.set(key, {
-            id: v.id || '',
-            cliente: v.cliente,
-            vendedorId: v.vendedorId,
-            vendedorNombre: v.vendedorNombre || (currentVendorProfile ? currentVendorProfile.displayName : v.vendedorId),
-            vendedorEmail: v.vendedorEmail || (currentVendorProfile ? currentVendorProfile.email : undefined),
-            sucursal: activeSucursal
-          });
-        }
-      }
-    });
-
     return Array.from(map.values());
-  }, [userRole, activeVendedorId, loggedInVendor, activacionData, volumenData, activeSucursal, currentVendorProfile]);
+  }, [userRole, activeVendedorId, loggedInVendor, activacionData, activeSucursal, currentVendorProfile]);
 
   // Restricción multicapa (Defensa en Profundidad): Alkosto denegado explícitamente a Sairu Valles
   // y habilitado únicamente para perfiles autorizados (ADMIN / SUPERVISOR).
@@ -1172,7 +1089,7 @@ export default function App() {
           try {
             window.history.replaceState(null, '', '/');
           } catch {}
-          setActiveTab('ACTIVACION_RUBRO');
+          setActiveTab('COBROS_OCR');
           setPermissionNotice(ALKOSTO_ACCESS_DENIED_MESSAGE);
         } else {
           setActiveTab('ALKOSTO');
@@ -1189,7 +1106,7 @@ export default function App() {
     };
   }, [isLoggedIn, hasAlkostoAccess]);
 
-  // Si cambia de usuario o rol y la pestaña activa no le corresponde, regresar a ACTIVACION_RUBRO
+  // Si cambia de usuario o rol y la pestaña activa no le corresponde, regresar a COBROS_OCR
   useEffect(() => {
     if (activeTab === 'ALKOSTO' && !hasAlkostoAccess) {
       try {
@@ -1197,14 +1114,14 @@ export default function App() {
           window.history.replaceState(null, '', '/');
         }
       } catch {}
-      setActiveTab('ACTIVACION_RUBRO');
+      setActiveTab('COBROS_OCR');
       setPermissionNotice(ALKOSTO_ACCESS_DENIED_MESSAGE);
     }
     if (activeTab === 'TRAZABILIDAD' && userRole !== 'ADMIN') {
-      setActiveTab('ACTIVACION_RUBRO');
+      setActiveTab('COBROS_OCR');
     }
     if (activeTab === 'MAESTRA' && userRole !== 'ADMIN') {
-      setActiveTab('ACTIVACION_RUBRO');
+      setActiveTab('COBROS_OCR');
     }
   }, [activeTab, hasAlkostoAccess, userRole]);
 
@@ -1298,25 +1215,7 @@ export default function App() {
     );
   }
 
-  if (loading && volumenData.length === 0 && activacionData.length === 0) {
-    return (
-      <div className="min-h-screen bg-black flex flex-col items-center justify-center p-4">
-        <div className="w-8 h-8 border-2 border-red-500/30 border-t-red-500 rounded-full animate-spin mb-4" />
-        <p className="text-neutral-400 font-mono text-xs tracking-widest uppercase animate-pulse mb-3">CARGANDO DATA...</p>
-        <button
-          onClick={() => setLoading(false)}
-          className="text-xs text-neutral-500 hover:text-neutral-300 font-sans underline cursor-pointer"
-        >
-          Continuar al dashboard
-        </button>
-      </div>
-    );
-  }
-
   const tabs = [
-    { id: 'ACTIVACION_RUBRO' as TabId, label: 'Activación (Por rubro)', icon: Target },
-    { id: 'VOLUMEN' as TabId, label: 'Volumen (SKU / KG)', icon: Package },
-    { id: 'ACTIVACION_CLIENTES' as TabId, label: 'Activación (Clientes)', icon: Users },
     { id: 'COBROS_OCR' as TabId, label: 'Cobros (OCR)', icon: ScanText },
     { 
       id: 'DEGUSTACIONES' as TabId, 
@@ -1366,7 +1265,7 @@ export default function App() {
             <div className="flex items-center gap-3">
               {(() => {
                 const activeObj = tabs.find(t => t.id === activeTab);
-                const ActiveIcon = activeObj?.icon || Target;
+                const ActiveIcon = activeObj?.icon || ScanText;
                 return (
                   <>
                     <div className="bg-red-600 text-white p-1.5 rounded-lg shadow-md shadow-red-900/20">
@@ -1591,37 +1490,6 @@ export default function App() {
             </div>
           }>
           <div className="animate-in fade-in slide-in-from-bottom-2 duration-500 space-y-6">
-            {(activeTab === 'VOLUMEN' || activeTab === 'ACTIVACION_RUBRO' || activeTab === 'ACTIVACION_CLIENTES') && (
-              <HistorialSection
-                key={activeTab}
-                vistaInicial={activeTab === 'VOLUMEN' ? 'volumen' : activeTab === 'ACTIVACION_RUBRO' ? 'rubros' : 'clientes'}
-                vendedor={activeVendedorId}
-              />
-            )}
-            {activeTab === 'ACTIVACION_RUBRO' && (
-              <ActivacionRubro 
-                filteredVolumen={filteredVolumen} 
-                filteredActivacion={filteredActivacion} 
-                metasActivacion={filteredMetas}
-                activeVendedorId={activeVendedorDisplayName}
-                vendedorFilter={activeVendedorId}
-              />
-            )}
-            {activeTab === 'VOLUMEN' && (
-              <VolumenTab 
-                filteredVolumen={filteredVolumen} 
-                activeVendedorId={activeVendedorDisplayName}
-                vendedorFilter={activeVendedorId}
-              />
-            )}
-            {activeTab === 'ACTIVACION_CLIENTES' && (
-              <ActivacionClientes 
-                filteredVolumen={filteredVolumen} 
-                filteredActivacion={filteredActivacion} 
-                activeVendedorId={activeVendedorDisplayName}
-                vendedorFilter={activeVendedorId}
-              />
-            )}
             {activeTab === 'COBROS_OCR' && (
               <CobrosOCR 
                 clientes={userRole === 'ADMIN' && activeVendedorId === 'ADMIN' ? activacionData : filteredActivacion} 
@@ -1643,12 +1511,18 @@ export default function App() {
                 clientesAsignados={clientesParaDegustaciones}
                 onNavigateToTab={(tab) => {
                   const candidate = String(tab || '').toUpperCase();
-                  if (candidate === 'RUTERO' || candidate === 'ENRUTADOR') {
-                    setActiveTab('ACTIVACION_RUBRO');
+                  if (
+                    candidate === 'RUTERO' ||
+                    candidate === 'ENRUTADOR' ||
+                    candidate === 'ACTIVACION_RUBRO' ||
+                    candidate === 'VOLUMEN' ||
+                    candidate === 'ACTIVACION_CLIENTES'
+                  ) {
+                    setActiveTab('COBROS_OCR');
                     return;
                   }
                   if (candidate === 'ALKOSTO' && !hasAlkostoAccess) {
-                    setActiveTab('ACTIVACION_RUBRO');
+                    setActiveTab('COBROS_OCR');
                     setPermissionNotice(ALKOSTO_ACCESS_DENIED_MESSAGE);
                     return;
                   }

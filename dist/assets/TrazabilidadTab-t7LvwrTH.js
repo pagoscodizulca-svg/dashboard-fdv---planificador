@@ -1,4 +1,4 @@
-import{j as e,l as k,s as _}from"./index-DZuR-bqO.js";import{a as r,A as I,t as D,d as w,m as v,R as y,f as O,h as U,ar as z,U as H,y as $}from"./vendor-icons-CZ7Jp_xK.js";import{g as F}from"./calendar-hkv7SIow.js";import"./vendor-react-YYs2nx55.js";import"./vendor-pdf-CPXXRinA.js";import"./vendor-supabase-DADWICq6.js";import"./vendor-firebase-BEvDW-y1.js";const L=`CREATE TABLE trazabilidad_login (
+import{j as e,h as k,s as _}from"./index-Bw_JrAhH.js";import{a as r,A as I,Y as D,d as w,m as v,R as y,f as O,h as U,_ as z,U as H,v as $}from"./vendor-icons-DPCu3t54.js";import{g as F}from"./calendar-hkv7SIow.js";import"./vendor-react-B3XJKcI3.js";import"./vendor-pdf-DnG5jTvT.js";import"./vendor-supabase-DADWICq6.js";import"./vendor-firebase-BEvDW-y1.js";const L=`CREATE TABLE trazabilidad_login (
   id uuid DEFAULT gen_random_uuid() PRIMARY KEY,
   usuario varchar(255) NOT NULL,
   rol varchar(50) NOT NULL,
