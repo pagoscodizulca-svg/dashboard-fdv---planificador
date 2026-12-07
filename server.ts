@@ -1361,15 +1361,28 @@ async function startServer() {
         }
 
         // Enriquecer ruta con etiqueta explícita de sede CENTRO cuando falte para que el clasificador Va() de Trade Marketing nunca la confunda con OCCIDENTE
+        // Además evitar creatorId='ADMIN' porque el filtro xa() de trade-marketing-qi6j.onrender.com excluye registros con creatorId === 'admin'
         const bridgeList = applyDegustacionesQueryFilters(list, req.query).map((d) => {
           const suc = normalizeSucursal(d.sucursal) || 'OCCIDENTE';
           const rutaStr = String(d.ruta || '').trim();
           const hasCentroMarker = /centro|caracas|valencia|aragua|maracay|miranda|carabobo/i.test(
             `${rutaStr} ${d.clienteNombre || ''} ${d.observaciones || ''}`
           );
+          const rawVendedorId = String(d.vendedorId || '').trim();
+          const safeVendedorId =
+            !rawVendedorId || rawVendedorId.toLowerCase() === 'admin'
+              ? (rutaStr || String(d.vendedorNombre || '').trim() || 'FDV_COMERCIAL')
+              : rawVendedorId;
+          const rawVendedorNombre = String(d.vendedorNombre || '').trim();
+          const safeVendedorNombre =
+            !rawVendedorNombre || rawVendedorNombre.toLowerCase() === 'admin'
+              ? (rutaStr || 'FUERZA DE VENTAS')
+              : rawVendedorNombre;
           return {
             ...d,
             sucursal: suc,
+            vendedorId: safeVendedorId,
+            vendedorNombre: safeVendedorNombre,
             ruta: suc === 'CENTRO' && !hasCentroMarker ? `${rutaStr || 'RUTA CENTRO'} [SUCURSAL CENTRO]` : rutaStr
           };
         });
@@ -1434,39 +1447,23 @@ async function startServer() {
     });
   });
 
-  function deriveSupabaseSurveysUrlFromJwt(token: string): string {
-    if (!token) return '';
-    try {
-      const parts = token.split('.');
-      if (parts.length < 2) return '';
-      const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'));
-      const ref = typeof payload?.ref === 'string' ? payload.ref.trim() : '';
-      if (/^[a-z0-9]{12,30}$/i.test(ref)) {
-        return `https://${ref}.supabase.co/rest/v1/surveys`;
-      }
-    } catch {}
-    return '';
-  }
-
   function resolveConfiguredEnvUrl(primary: string | undefined, secondary: string | undefined, fallback: string): string {
     if (primary !== undefined) return primary.trim();
     if (secondary !== undefined) return secondary.trim();
     return fallback;
   }
 
-  const DEFAULT_GERENCIA_TRADE_API_URL = 'https://codizulca-dashboard-4.onrender.com/api/degustaciones';
+  // Enrutamiento exclusivo hacia https://trade-marketing-qi6j.onrender.com (/promotoras) vía puente autorizado GET/PUT.
+  // No se reenvía a otros endpoints externos (como codizulca-dashboard-4 o Uterio) salvo configuración explícita por variable de entorno.
   const GOOGLE_SCRIPT_WEBHOOK_URL = (process.env.GOOGLE_SCRIPT_WEBHOOK_URL || '').trim();
   const GERENCIA_TRADE_API_URL = resolveConfiguredEnvUrl(
     process.env.TRADE_MARKETING_API_URL,
     process.env.GERENCIA_TRADE_API_URL,
-    DEFAULT_GERENCIA_TRADE_API_URL
+    ''
   );
   const TRADE_MARKETING_API_KEY = (process.env.TRADE_MARKETING_API_KEY || '').trim();
   const GERENCIA_UTERIO_ANON_KEY = (process.env.GERENCIA_UTERIO_ANON_KEY || '').trim();
-  const GERENCIA_UTERIO_SURVEYS_URL =
-    process.env.GERENCIA_UTERIO_SURVEYS_URL !== undefined
-      ? process.env.GERENCIA_UTERIO_SURVEYS_URL.trim()
-      : deriveSupabaseSurveysUrlFromJwt(GERENCIA_UTERIO_ANON_KEY);
+  const GERENCIA_UTERIO_SURVEYS_URL = (process.env.GERENCIA_UTERIO_SURVEYS_URL || '').trim();
   const GERENCIA_SUPABASE_SURVEYS_URL =
     process.env.GERENCIA_SUPABASE_SURVEYS_URL !== undefined
       ? process.env.GERENCIA_SUPABASE_SURVEYS_URL.trim()

@@ -31,13 +31,9 @@ services:
         sync: false
       - key: TRADE_SUPABASE_SERVICE_ROLE_KEY
         sync: false
-      - key: GERENCIA_TRADE_API_URL
-        value: "https://codizulca-dashboard-4.onrender.com/api/degustaciones"
-      - key: GERENCIA_UTERIO_ANON_KEY
-        sync: false
+      - key: TRADE_MARKETING_TRUSTED_ORIGINS
+        value: "https://trade-marketing-qi6j.onrender.com"
       - key: TRADE_MARKETING_API_KEY
-        sync: false
-      - key: GOOGLE_SCRIPT_WEBHOOK_URL
         sync: false
       - key: JWT_SECRET
         generateValue: true

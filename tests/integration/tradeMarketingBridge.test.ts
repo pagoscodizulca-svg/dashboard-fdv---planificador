@@ -341,6 +341,44 @@ describe('Integration: Trade Marketing Bridge (zi/Bi contract), Cold-Start Retry
       headers: { 'X-Sync-Token': 'bridge-test-secret-token-2026' }
     });
     expect(tokenGet.status).toBe(200);
+
+    // 7. Verificar que el puente jamás expone vendedorId='ADMIN' (que el filtro xa() de /promotoras descartaría)
+    const adminDegId = `deg-admin-safe-${Date.now()}`;
+    createdIds.push(adminDegId);
+    const adminCreate = await fetch(`${fdvBaseUrl}/api/degustaciones`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${adminToken}`,
+        'X-Active-Sucursal': 'OCCIDENTE'
+      },
+      body: JSON.stringify({
+        id: adminDegId,
+        sucursal: 'OCCIDENTE',
+        clienteCodigo: 'PDV-ADM',
+        clienteNombre: 'ABASTO PRUEBA ADMIN',
+        vendedorNombre: 'ADMIN',
+        vendedorId: 'ADMIN',
+        ruta: 'RUTA OCCIDENTE 01',
+        fecha: bookingDate,
+        turno: 'MAÑANA',
+        productos: ['MORTADELA'],
+        kilosEstimados: 2,
+        personasEstimadas: 150,
+        requierePromotora: true,
+        materialPop: true
+      })
+    });
+    expect(adminCreate.status).toBe(200);
+    const tmAfterAdmin = await (
+      await fetch(`${fdvBaseUrl}/api/degustaciones`, {
+        headers: { Origin: 'https://trade-marketing-qi6j.onrender.com', Accept: 'application/json' }
+      })
+    ).json();
+    const adminRowInBridge = tmAfterAdmin.data.find((d: any) => d.id === adminDegId);
+    expect(adminRowInBridge).toBeDefined();
+    expect(String(adminRowInBridge.vendedorId).toLowerCase()).not.toBe('admin');
+    expect(String(adminRowInBridge.vendedorNombre).toLowerCase()).not.toBe('admin');
   });
 
   it('queues failed deliveries during simulated Render 503 cold start and automatically retries until 100% delivered', async () => {

@@ -528,7 +528,7 @@ export async function syncToGerenciaDashboard(degustacion: Degustacion): Promise
   try {
     const tradeItem = buildTradeMarketingItem(degustacion);
     const surveyPayload = buildGerenciaSurveyPayload(degustacion);
-    const targetTradeUrl = GERENCIA_TRADE_API_URL || 'https://codizulca-dashboard-4.onrender.com/api/degustaciones';
+    const targetTradeUrl = GERENCIA_TRADE_API_URL || '/api/degustaciones';
 
     const [renderOk, uterioOk, nudltOk] = await Promise.all([
       fetch(targetTradeUrl, {
@@ -544,7 +544,7 @@ export async function syncToGerenciaDashboard(degustacion: Degustacion): Promise
 
     return renderOk || uterioOk || nudltOk;
   } catch (err) {
-    console.warn('Error sincronizando con el Dashboard de Gerencia:', err);
+    console.warn('Error sincronizando con Trade Marketing:', err);
     return false;
   }
 }
@@ -553,7 +553,7 @@ export async function deleteFromGerenciaDashboard(id: string): Promise<boolean> 
   try {
     const cleanId = String(id).replace(/^DEG-/, '');
     const degId = `DEG-${cleanId}`;
-    const targetTradeUrl = GERENCIA_TRADE_API_URL || 'https://codizulca-dashboard-4.onrender.com/api/degustaciones';
+    const targetTradeUrl = GERENCIA_TRADE_API_URL || '/api/degustaciones';
 
     const [renderDel, uterioDel, nudltDel] = await Promise.all([
       fetch(`${targetTradeUrl}/${encodeURIComponent(degId)}`, { method: 'DELETE' })
