@@ -11968,6 +11968,55 @@ async function startServer() {
     }
     throw lastErr || new Error(`Fetch failed for ${url}`);
   }
+  let degustacionesTableHasSucursalColumn = null;
+  function isTransientSupabaseWriteError(err) {
+    if (!err) return false;
+    const code = String(err.code || "").trim();
+    const msg = String(err.message || err || "").toLowerCase();
+    if (code === "42501" || code === "23514" || code === "23502" || code === "23503" || code === "42703" || code === "PGRST204" || code === "PGRST205" || /row-level security|cross_branch|mismatch|multisede_|could not find the|does not exist/i.test(msg)) {
+      return false;
+    }
+    return true;
+  }
+  async function executeSupabaseWriteWithRetry(operation, maxAttempts = 3) {
+    let lastResult = null;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      try {
+        const res = await operation();
+        if (!res.error || !isTransientSupabaseWriteError(res.error) || attempt === maxAttempts) {
+          return res;
+        }
+        lastResult = res;
+      } catch (err) {
+        if (attempt === maxAttempts) {
+          return { error: err };
+        }
+      }
+      await new Promise((r) => setTimeout(r, 300 * Math.pow(2, attempt - 1)));
+    }
+    return lastResult;
+  }
+  async function fetchPaginatedDegustacionesRows(activeClient, scopeSucursal, withSucursalFilter) {
+    const pageSize = 1e3;
+    const maxPages = 5;
+    const collected = [];
+    for (let page = 0; page < maxPages; page++) {
+      const from = page * pageSize;
+      const to = from + pageSize - 1;
+      let query2 = activeClient.from("degustaciones").select("*").order("fecha", { ascending: false }).range(from, to);
+      if (withSucursalFilter) {
+        query2 = query2.eq("sucursal", scopeSucursal);
+      }
+      const { data, error } = await query2;
+      if (error) {
+        return { rows: null, error };
+      }
+      const batch = Array.isArray(data) ? data : [];
+      collected.push(...batch);
+      if (batch.length < pageSize) break;
+    }
+    return { rows: collected, error: null };
+  }
   async function loadAllMergedDegustaciones(scopeSucursal, actor, options) {
     const cacheKey = `${scopeSucursal}::${actor ? `${actor.role}:${actor.username}` : "BRIDGE_ADMIN"}`;
     if (!options?.bypassCache) {
@@ -11986,13 +12035,27 @@ async function startServer() {
     if (activeClient) {
       try {
         let supaList = null;
-        const { data, error } = await activeClient.from("degustaciones").select("*").eq("sucursal", scopeSucursal).order("fecha", { ascending: false });
-        if (!error && Array.isArray(data)) {
-          supaList = data;
-        } else if (error && !tradeSupabaseCfg.strictSucursalColumn && scopeSucursal === "OCCIDENTE" && /sucursal|schema cache|42703|PGRST204/i.test(String(error.message || error.code || ""))) {
-          const legacyRes = await activeClient.from("degustaciones").select("*").order("fecha", { ascending: false });
-          if (!legacyRes.error && Array.isArray(legacyRes.data)) {
-            supaList = legacyRes.data;
+        const skipSucursalQueryOnLegacy = !tradeSupabaseCfg.strictSucursalColumn && degustacionesTableHasSucursalColumn === false;
+        if (skipSucursalQueryOnLegacy) {
+          if (scopeSucursal === "OCCIDENTE") {
+            const legacyRes = await fetchPaginatedDegustacionesRows(activeClient, scopeSucursal, false);
+            if (!legacyRes.error && Array.isArray(legacyRes.rows)) {
+              supaList = legacyRes.rows;
+            }
+          }
+        } else {
+          const primaryRes = await fetchPaginatedDegustacionesRows(activeClient, scopeSucursal, true);
+          if (!primaryRes.error && Array.isArray(primaryRes.rows)) {
+            degustacionesTableHasSucursalColumn = true;
+            supaList = primaryRes.rows;
+          } else if (primaryRes.error && !tradeSupabaseCfg.strictSucursalColumn && /sucursal|schema cache|42703|PGRST204/i.test(String(primaryRes.error.message || primaryRes.error.code || ""))) {
+            degustacionesTableHasSucursalColumn = false;
+            if (scopeSucursal === "OCCIDENTE") {
+              const legacyRes = await fetchPaginatedDegustacionesRows(activeClient, scopeSucursal, false);
+              if (!legacyRes.error && Array.isArray(legacyRes.rows)) {
+                supaList = legacyRes.rows;
+              }
+            }
           }
         }
         if (Array.isArray(supaList)) {
@@ -12140,14 +12203,25 @@ async function startServer() {
         }
         const bridgeList = applyDegustacionesQueryFilters(list, req.query).map((d) => {
           const suc = normalizeSucursal(d.sucursal) || "OCCIDENTE";
-          const rutaStr = String(d.ruta || "").trim();
-          const hasCentroMarker = /centro|caracas|valencia|aragua|maracay|miranda|carabobo/i.test(
-            `${rutaStr} ${d.clienteNombre || ""} ${d.observaciones || ""}`
-          );
+          const rawVendedorNombre = String(d.vendedorNombre || "").trim();
+          const vendorProf = getVendorProfile(rawVendedorNombre, suc);
+          const canonicalRouteFromProfile = vendorProf?.routes?.[0]?.id || rawVendedorNombre || "RUTA COMERCIAL";
+          const rawRuta = String(d.ruta || "").trim();
+          const isSyntheticRoute = !rawRuta || rawRuta.toUpperCase() === "ALL_MY_ROUTES" || rawRuta.toUpperCase() === "SUPERVISOR_ALL";
+          const cleanRutaBase = isSyntheticRoute ? canonicalRouteFromProfile : rawRuta;
+          const hasOccidenteMarker = /\b(OCCIDENTE|ZULIA|MARACAIBO)\b/i.test(cleanRutaBase);
+          const hasCentroMarker = /\b(CENTRO|CARACAS|VALENCIA|ARAGUA|MARACAY|MIRANDA|CARABOBO)\b/i.test(cleanRutaBase);
+          const finalRuta = suc === "OCCIDENTE" ? hasOccidenteMarker ? cleanRutaBase : `${cleanRutaBase} (OCCIDENTE)` : hasCentroMarker ? cleanRutaBase : `${cleanRutaBase} (CENTRO)`;
+          const rawVendedorId = String(d.vendedorId || "").trim();
+          const isBadVendorId = !rawVendedorId || rawVendedorId.toLowerCase() === "admin" || rawVendedorId.toUpperCase() === "ALL_MY_ROUTES" || rawVendedorId.toUpperCase() === "SUPERVISOR_ALL";
+          const safeVendedorId = isBadVendorId ? cleanRutaBase || rawVendedorNombre || "FDV_COMERCIAL" : rawVendedorId;
+          const safeVendedorNombre = !rawVendedorNombre || rawVendedorNombre.toLowerCase() === "admin" ? cleanRutaBase || "FUERZA DE VENTAS" : rawVendedorNombre;
           return {
             ...d,
             sucursal: suc,
-            ruta: suc === "CENTRO" && !hasCentroMarker ? `${rutaStr || "RUTA CENTRO"} [SUCURSAL CENTRO]` : rutaStr
+            vendedorId: safeVendedorId,
+            vendedorNombre: safeVendedorNombre,
+            ruta: finalRuta
           };
         });
         res.setHeader("Cache-Control", "no-store");
@@ -12199,35 +12273,20 @@ async function startServer() {
       }
     });
   });
-  function deriveSupabaseSurveysUrlFromJwt(token) {
-    if (!token) return "";
-    try {
-      const parts = token.split(".");
-      if (parts.length < 2) return "";
-      const payload = JSON.parse(Buffer.from(parts[1], "base64url").toString("utf8"));
-      const ref = typeof payload?.ref === "string" ? payload.ref.trim() : "";
-      if (/^[a-z0-9]{12,30}$/i.test(ref)) {
-        return `https://${ref}.supabase.co/rest/v1/surveys`;
-      }
-    } catch {
-    }
-    return "";
-  }
   function resolveConfiguredEnvUrl(primary, secondary, fallback) {
     if (primary !== void 0) return primary.trim();
     if (secondary !== void 0) return secondary.trim();
     return fallback;
   }
-  const DEFAULT_GERENCIA_TRADE_API_URL = "https://codizulca-dashboard-4.onrender.com/api/degustaciones";
   const GOOGLE_SCRIPT_WEBHOOK_URL = (process.env.GOOGLE_SCRIPT_WEBHOOK_URL || "").trim();
   const GERENCIA_TRADE_API_URL = resolveConfiguredEnvUrl(
     process.env.TRADE_MARKETING_API_URL,
     process.env.GERENCIA_TRADE_API_URL,
-    DEFAULT_GERENCIA_TRADE_API_URL
+    ""
   );
   const TRADE_MARKETING_API_KEY = (process.env.TRADE_MARKETING_API_KEY || "").trim();
   const GERENCIA_UTERIO_ANON_KEY = (process.env.GERENCIA_UTERIO_ANON_KEY || "").trim();
-  const GERENCIA_UTERIO_SURVEYS_URL = process.env.GERENCIA_UTERIO_SURVEYS_URL !== void 0 ? process.env.GERENCIA_UTERIO_SURVEYS_URL.trim() : deriveSupabaseSurveysUrlFromJwt(GERENCIA_UTERIO_ANON_KEY);
+  const GERENCIA_UTERIO_SURVEYS_URL = (process.env.GERENCIA_UTERIO_SURVEYS_URL || "").trim();
   const GERENCIA_SUPABASE_SURVEYS_URL = process.env.GERENCIA_SUPABASE_SURVEYS_URL !== void 0 ? process.env.GERENCIA_SUPABASE_SURVEYS_URL.trim() : SUPABASE_URL ? `${SUPABASE_URL}/rest/v1/surveys` : "";
   const GERENCIA_SUPABASE_ANON_KEY = (process.env.GERENCIA_SUPABASE_ANON_KEY || SUPABASE_SERVICE_ROLE_KEY || "").trim();
   getTradeSyncHealthSummary = () => ({
@@ -13117,12 +13176,23 @@ async function startServer() {
         if (scopedClient) {
           const explicitRow = buildSupabaseDegustacionRow(record, authoritativeSucursal);
           const customRpc = String(process.env.TRADE_SUPABASE_INSERT_RPC || "").trim();
+          const skipSucColKnownLegacy = !customRpc && !tradeSupabaseCfg.strictSucursalColumn && authoritativeSucursal === "OCCIDENTE" && degustacionesTableHasSucursalColumn === false;
           let supaErr = null;
-          if (customRpc) {
-            const rpcRes = await scopedClient.rpc(customRpc, { p_payload: explicitRow, p_sucursal: authoritativeSucursal });
+          if (skipSucColKnownLegacy) {
+            const { sucursal: _omitSuc, ...legacyRow } = explicitRow;
+            const retryRes = await executeSupabaseWriteWithRetry(
+              () => scopedClient.from("degustaciones").upsert(legacyRow, { onConflict: "id" })
+            );
+            supaErr = retryRes.error;
+          } else if (customRpc) {
+            const rpcRes = await executeSupabaseWriteWithRetry(
+              () => scopedClient.rpc(customRpc, { p_payload: explicitRow, p_sucursal: authoritativeSucursal })
+            );
             supaErr = rpcRes.error;
           } else {
-            const upRes = await scopedClient.from("degustaciones").upsert(explicitRow, { onConflict: "id" });
+            const upRes = await executeSupabaseWriteWithRetry(
+              () => scopedClient.from("degustaciones").upsert(explicitRow, { onConflict: "id" })
+            );
             supaErr = upRes.error;
           }
           if (supaErr) {
@@ -13130,12 +13200,20 @@ async function startServer() {
             const errCode = String(supaErr.code || "");
             const isMissingSucColOnLegacy = !tradeSupabaseCfg.strictSucursalColumn && authoritativeSucursal === "OCCIDENTE" && (errCode === "PGRST204" || errCode === "42703" || /Could not find the 'sucursal' column/i.test(errMsg));
             if (isMissingSucColOnLegacy) {
+              degustacionesTableHasSucursalColumn = false;
               const { sucursal: _omitSuc, ...legacyRow } = explicitRow;
-              const retryRes = await scopedClient.from("degustaciones").upsert(legacyRow, { onConflict: "id" });
+              const retryRes = await executeSupabaseWriteWithRetry(
+                () => scopedClient.from("degustaciones").upsert(legacyRow, { onConflict: "id" })
+              );
               if (!retryRes.error) {
                 supabaseDegustacionesOk = true;
               } else {
-                console.warn("[SUPABASE] Error en fallback legacy de degustaci\xF3n:", retryRes.error.message);
+                const dbErr = new Error(
+                  `No se pudo confirmar el guardado en base de datos (${retryRes.error.message || "error transitorio"}). Reintenta en unos segundos.`
+                );
+                dbErr.httpStatus = 503;
+                dbErr.code = "PRIMARY_DB_UNAVAILABLE";
+                throw dbErr;
               }
             } else if (errCode === "42501" || errCode === "23514" || errCode === "23502" || /row-level security|CROSS_BRANCH|VENDOR_SUCURSAL_MISMATCH|MULTISEDE_/i.test(errMsg)) {
               const secErr = new Error(errMsg || "Rechazado por pol\xEDtica RLS o integridad multisede en Supabase");
@@ -13150,9 +13228,18 @@ async function startServer() {
               schemaErr.code = "MULTISEDE_SCHEMA_REQUIRED";
               throw schemaErr;
             } else {
-              console.warn("[SUPABASE] Error en upsert de degustaci\xF3n:", errMsg);
+              console.error("[SUPABASE] Fallo persistiendo degustaci\xF3n tras 3 intentos:", errMsg);
+              const dbErr = new Error(
+                `No se pudo confirmar la persistencia en base de datos (${errMsg || "error de red"}). La solicitud puede reintentarse con seguridad sin duplicarse.`
+              );
+              dbErr.httpStatus = 503;
+              dbErr.code = "PRIMARY_DB_UNAVAILABLE";
+              throw dbErr;
             }
           } else {
+            if (!skipSucColKnownLegacy && !customRpc) {
+              degustacionesTableHasSucursalColumn = true;
+            }
             supabaseDegustacionesOk = true;
           }
         }
@@ -13280,9 +13367,17 @@ async function startServer() {
           if (sanitizedUpdates.promotoraAsignada !== void 0) supaUpdate.promotora_asignada = sanitizedUpdates.promotoraAsignada;
           if (sanitizedUpdates.notasTradeMarketing !== void 0) supaUpdate.notas_trade_marketing = sanitizedUpdates.notasTradeMarketing;
           if (sanitizedUpdates.resultado !== void 0) supaUpdate.resultado = sanitizedUpdates.resultado;
-          const { error: supaErr } = await tradeSupabase.from("degustaciones").update(supaUpdate).eq("id", cleanId);
+          const { error: supaErr } = await executeSupabaseWriteWithRetry(
+            () => tradeSupabase.from("degustaciones").update(supaUpdate).eq("id", cleanId)
+          );
           if (supaErr) {
-            console.warn("[TRADE BRIDGE] Error actualizando degustaci\xF3n en Supabase:", supaErr.message);
+            console.error("[TRADE BRIDGE] Error actualizando degustaci\xF3n en Supabase tras 3 intentos:", supaErr.message);
+            return res.status(503).json({
+              success: false,
+              retryable: true,
+              code: "PRIMARY_DB_UNAVAILABLE",
+              error: "No se pudo persistir el retorno de estado en base de datos. Reintenta en unos segundos."
+            });
           }
         }
         degustacionesMemoryStore.set(cleanId, mergedRecord);
