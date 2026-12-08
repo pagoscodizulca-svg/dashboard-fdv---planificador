@@ -1152,6 +1152,81 @@ async function startServer() {
     throw lastErr || new Error(`Fetch failed for ${url}`);
   }
 
+  // Caché de detección de columna `sucursal` en BD legacy (evita doble roundtrip fallido en cada consulta fría)
+  let degustacionesTableHasSucursalColumn: boolean | null = null;
+
+  function isTransientSupabaseWriteError(err: any): boolean {
+    if (!err) return false;
+    const code = String(err.code || '').trim();
+    const msg = String(err.message || err || '').toLowerCase();
+    // Nunca reintentar errores deterministas de RLS, permisos, check constraints o columnas inexistentes
+    if (
+      code === '42501' ||
+      code === '23514' ||
+      code === '23502' ||
+      code === '23503' ||
+      code === '42703' ||
+      code === 'PGRST204' ||
+      code === 'PGRST205' ||
+      /row-level security|cross_branch|mismatch|multisede_|could not find the|does not exist/i.test(msg)
+    ) {
+      return false;
+    }
+    return true;
+  }
+
+  async function executeSupabaseWriteWithRetry<T extends { error: any }>(
+    operation: () => PromiseLike<T>,
+    maxAttempts: number = 3
+  ): Promise<T> {
+    let lastResult: T | null = null;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      try {
+        const res = await operation();
+        if (!res.error || !isTransientSupabaseWriteError(res.error) || attempt === maxAttempts) {
+          return res;
+        }
+        lastResult = res;
+      } catch (err: any) {
+        if (attempt === maxAttempts) {
+          return { error: err } as T;
+        }
+      }
+      await new Promise((r) => setTimeout(r, 300 * Math.pow(2, attempt - 1)));
+    }
+    return lastResult as T;
+  }
+
+  async function fetchPaginatedDegustacionesRows(
+    activeClient: any,
+    scopeSucursal: Sucursal,
+    withSucursalFilter: boolean
+  ): Promise<{ rows: any[] | null; error: any }> {
+    const pageSize = 1000;
+    const maxPages = 5;
+    const collected: any[] = [];
+    for (let page = 0; page < maxPages; page++) {
+      const from = page * pageSize;
+      const to = from + pageSize - 1;
+      let query = activeClient
+        .from('degustaciones')
+        .select('*')
+        .order('fecha', { ascending: false })
+        .range(from, to);
+      if (withSucursalFilter) {
+        query = query.eq('sucursal', scopeSucursal);
+      }
+      const { data, error } = await query;
+      if (error) {
+        return { rows: null, error };
+      }
+      const batch = Array.isArray(data) ? data : [];
+      collected.push(...batch);
+      if (batch.length < pageSize) break;
+    }
+    return { rows: collected, error: null };
+  }
+
   async function loadAllMergedDegustaciones(
     scopeSucursal: Sucursal,
     actor?: { username: string; role: string; vendorId: string },
@@ -1178,28 +1253,36 @@ async function startServer() {
     if (activeClient) {
       try {
         let supaList: any[] | null = null;
-        const { data, error } = await activeClient
-          .from('degustaciones')
-          .select('*')
-          .eq('sucursal', scopeSucursal)
-          .order('fecha', { ascending: false });
+        const skipSucursalQueryOnLegacy =
+          !tradeSupabaseCfg.strictSucursalColumn && degustacionesTableHasSucursalColumn === false;
 
-        if (!error && Array.isArray(data)) {
-          supaList = data;
-        } else if (
-          error &&
-          !tradeSupabaseCfg.strictSucursalColumn &&
-          scopeSucursal === 'OCCIDENTE' &&
-          /sucursal|schema cache|42703|PGRST204/i.test(String(error.message || error.code || ''))
-        ) {
-          // Compatibilidad transitoria solo para OCCIDENTE si la BD legacy aún no tiene columna sucursal
-          // (NUNCA exponer filas legacy de Occidente a una sesión de CENTRO)
-          const legacyRes = await activeClient
-            .from('degustaciones')
-            .select('*')
-            .order('fecha', { ascending: false });
-          if (!legacyRes.error && Array.isArray(legacyRes.data)) {
-            supaList = legacyRes.data;
+        if (skipSucursalQueryOnLegacy) {
+          // BD legacy confirmada sin columna sucursal: consultar directo solo para OCCIDENTE (0 filas para CENTRO)
+          if (scopeSucursal === 'OCCIDENTE') {
+            const legacyRes = await fetchPaginatedDegustacionesRows(activeClient, scopeSucursal, false);
+            if (!legacyRes.error && Array.isArray(legacyRes.rows)) {
+              supaList = legacyRes.rows;
+            }
+          }
+        } else {
+          const primaryRes = await fetchPaginatedDegustacionesRows(activeClient, scopeSucursal, true);
+          if (!primaryRes.error && Array.isArray(primaryRes.rows)) {
+            degustacionesTableHasSucursalColumn = true;
+            supaList = primaryRes.rows;
+          } else if (
+            primaryRes.error &&
+            !tradeSupabaseCfg.strictSucursalColumn &&
+            /sucursal|schema cache|42703|PGRST204/i.test(String(primaryRes.error.message || primaryRes.error.code || ''))
+          ) {
+            degustacionesTableHasSucursalColumn = false;
+            if (scopeSucursal === 'OCCIDENTE') {
+              // Compatibilidad transitoria solo para OCCIDENTE si la BD legacy aún no tiene columna sucursal
+              // (NUNCA exponer filas legacy de Occidente a una sesión de CENTRO)
+              const legacyRes = await fetchPaginatedDegustacionesRows(activeClient, scopeSucursal, false);
+              if (!legacyRes.error && Array.isArray(legacyRes.rows)) {
+                supaList = legacyRes.rows;
+              }
+            }
           }
         }
 
@@ -1360,30 +1443,52 @@ async function startServer() {
           list = await loadAllMergedDegustacionesForAllBranches();
         }
 
-        // Enriquecer ruta con etiqueta explícita de sede CENTRO cuando falte para que el clasificador Va() de Trade Marketing nunca la confunda con OCCIDENTE
-        // Además evitar creatorId='ADMIN' porque el filtro xa() de trade-marketing-qi6j.onrender.com excluye registros con creatorId === 'admin'
+        // Enriquecimiento determinista para https://trade-marketing-qi6j.onrender.com/promotoras:
+        // 1. Resuelve rutas legacy 'ALL_MY_ROUTES' / 'SUPERVISOR_ALL' al nombre de ruta real del vendedor.
+        // 2. Etiqueta explícitamente (OCCIDENTE) o (CENTRO) en `ruta` para que el clasificador regional Va() de Trade Marketing
+        //    JAMÁS oculte clientes de Occidente con nombres que contengan palabras de Centro (ej. "TORRES VARGAS", "CENTRO", "LIBERTADOR").
+        // 3. Sanitiza creatorId/vendedorId='ADMIN' para evitar exclusión por el filtro xa() de Trade Marketing.
         const bridgeList = applyDegustacionesQueryFilters(list, req.query).map((d) => {
           const suc = normalizeSucursal(d.sucursal) || 'OCCIDENTE';
-          const rutaStr = String(d.ruta || '').trim();
-          const hasCentroMarker = /centro|caracas|valencia|aragua|maracay|miranda|carabobo/i.test(
-            `${rutaStr} ${d.clienteNombre || ''} ${d.observaciones || ''}`
-          );
-          const rawVendedorId = String(d.vendedorId || '').trim();
-          const safeVendedorId =
-            !rawVendedorId || rawVendedorId.toLowerCase() === 'admin'
-              ? (rutaStr || String(d.vendedorNombre || '').trim() || 'FDV_COMERCIAL')
-              : rawVendedorId;
           const rawVendedorNombre = String(d.vendedorNombre || '').trim();
+          const vendorProf = getVendorProfile(rawVendedorNombre, suc);
+          const canonicalRouteFromProfile = vendorProf?.routes?.[0]?.id || rawVendedorNombre || 'RUTA COMERCIAL';
+
+          const rawRuta = String(d.ruta || '').trim();
+          const isSyntheticRoute =
+            !rawRuta ||
+            rawRuta.toUpperCase() === 'ALL_MY_ROUTES' ||
+            rawRuta.toUpperCase() === 'SUPERVISOR_ALL';
+          const cleanRutaBase = isSyntheticRoute ? canonicalRouteFromProfile : rawRuta;
+
+          const hasOccidenteMarker = /\b(OCCIDENTE|ZULIA|MARACAIBO)\b/i.test(cleanRutaBase);
+          const hasCentroMarker = /\b(CENTRO|CARACAS|VALENCIA|ARAGUA|MARACAY|MIRANDA|CARABOBO)\b/i.test(cleanRutaBase);
+
+          const finalRuta =
+            suc === 'OCCIDENTE'
+              ? (hasOccidenteMarker ? cleanRutaBase : `${cleanRutaBase} (OCCIDENTE)`)
+              : (hasCentroMarker ? cleanRutaBase : `${cleanRutaBase} (CENTRO)`);
+
+          const rawVendedorId = String(d.vendedorId || '').trim();
+          const isBadVendorId =
+            !rawVendedorId ||
+            rawVendedorId.toLowerCase() === 'admin' ||
+            rawVendedorId.toUpperCase() === 'ALL_MY_ROUTES' ||
+            rawVendedorId.toUpperCase() === 'SUPERVISOR_ALL';
+          const safeVendedorId = isBadVendorId
+            ? (cleanRutaBase || rawVendedorNombre || 'FDV_COMERCIAL')
+            : rawVendedorId;
           const safeVendedorNombre =
             !rawVendedorNombre || rawVendedorNombre.toLowerCase() === 'admin'
-              ? (rutaStr || 'FUERZA DE VENTAS')
+              ? (cleanRutaBase || 'FUERZA DE VENTAS')
               : rawVendedorNombre;
+
           return {
             ...d,
             sucursal: suc,
             vendedorId: safeVendedorId,
             vendedorNombre: safeVendedorNombre,
-            ruta: suc === 'CENTRO' && !hasCentroMarker ? `${rutaStr || 'RUTA CENTRO'} [SUCURSAL CENTRO]` : rutaStr
+            ruta: finalRuta
           };
         });
 
@@ -2544,19 +2649,32 @@ async function startServer() {
           sucursal: authoritativeSucursal
         });
 
-        // A. Persistencia primaria estrictamente awaited en Supabase compartido con `sucursal` explícito (cumpliendo RLS + Trigger)
+        // A. Persistencia primaria estrictamente awaited en Supabase compartido con reintento automático (3 intentos) para evitar pérdidas silenciosas
         if (scopedClient) {
           const explicitRow = buildSupabaseDegustacionRow(record, authoritativeSucursal);
           const customRpc = String(process.env.TRADE_SUPABASE_INSERT_RPC || '').trim();
-          let supaErr: any = null;
+          const skipSucColKnownLegacy =
+            !customRpc &&
+            !tradeSupabaseCfg.strictSucursalColumn &&
+            authoritativeSucursal === 'OCCIDENTE' &&
+            degustacionesTableHasSucursalColumn === false;
 
-          if (customRpc) {
-            const rpcRes = await scopedClient.rpc(customRpc, { p_payload: explicitRow, p_sucursal: authoritativeSucursal });
+          let supaErr: any = null;
+          if (skipSucColKnownLegacy) {
+            const { sucursal: _omitSuc, ...legacyRow } = explicitRow;
+            const retryRes = await executeSupabaseWriteWithRetry(() =>
+              scopedClient.from('degustaciones').upsert(legacyRow, { onConflict: 'id' })
+            );
+            supaErr = retryRes.error;
+          } else if (customRpc) {
+            const rpcRes = await executeSupabaseWriteWithRetry(() =>
+              scopedClient.rpc(customRpc, { p_payload: explicitRow, p_sucursal: authoritativeSucursal })
+            );
             supaErr = rpcRes.error;
           } else {
-            const upRes = await scopedClient
-              .from('degustaciones')
-              .upsert(explicitRow, { onConflict: 'id' });
+            const upRes = await executeSupabaseWriteWithRetry(() =>
+              scopedClient.from('degustaciones').upsert(explicitRow, { onConflict: 'id' })
+            );
             supaErr = upRes.error;
           }
 
@@ -2569,12 +2687,20 @@ async function startServer() {
               (errCode === 'PGRST204' || errCode === '42703' || /Could not find the 'sucursal' column/i.test(errMsg));
 
             if (isMissingSucColOnLegacy) {
+              degustacionesTableHasSucursalColumn = false;
               const { sucursal: _omitSuc, ...legacyRow } = explicitRow;
-              const retryRes = await scopedClient.from('degustaciones').upsert(legacyRow, { onConflict: 'id' });
+              const retryRes = await executeSupabaseWriteWithRetry(() =>
+                scopedClient.from('degustaciones').upsert(legacyRow, { onConflict: 'id' })
+              );
               if (!retryRes.error) {
                 supabaseDegustacionesOk = true;
               } else {
-                console.warn("[SUPABASE] Error en fallback legacy de degustación:", retryRes.error.message);
+                const dbErr: any = new Error(
+                  `No se pudo confirmar el guardado en base de datos (${retryRes.error.message || 'error transitorio'}). Reintenta en unos segundos.`
+                );
+                dbErr.httpStatus = 503;
+                dbErr.code = 'PRIMARY_DB_UNAVAILABLE';
+                throw dbErr;
               }
             } else if (
               errCode === '42501' ||
@@ -2594,9 +2720,18 @@ async function startServer() {
               schemaErr.code = 'MULTISEDE_SCHEMA_REQUIRED';
               throw schemaErr;
             } else {
-              console.warn("[SUPABASE] Error en upsert de degustación:", errMsg);
+              console.error("[SUPABASE] Fallo persistiendo degustación tras 3 intentos:", errMsg);
+              const dbErr: any = new Error(
+                `No se pudo confirmar la persistencia en base de datos (${errMsg || 'error de red'}). La solicitud puede reintentarse con seguridad sin duplicarse.`
+              );
+              dbErr.httpStatus = 503;
+              dbErr.code = 'PRIMARY_DB_UNAVAILABLE';
+              throw dbErr;
             }
           } else {
+            if (!skipSucColKnownLegacy && !customRpc) {
+              degustacionesTableHasSucursalColumn = true;
+            }
             supabaseDegustacionesOk = true;
           }
         }
@@ -2752,12 +2887,17 @@ async function startServer() {
           if (sanitizedUpdates.notasTradeMarketing !== undefined) supaUpdate.notas_trade_marketing = sanitizedUpdates.notasTradeMarketing;
           if (sanitizedUpdates.resultado !== undefined) supaUpdate.resultado = sanitizedUpdates.resultado;
 
-          const { error: supaErr } = await tradeSupabase
-            .from('degustaciones')
-            .update(supaUpdate)
-            .eq('id', cleanId);
+          const { error: supaErr } = await executeSupabaseWriteWithRetry(() =>
+            tradeSupabase.from('degustaciones').update(supaUpdate).eq('id', cleanId)
+          );
           if (supaErr) {
-            console.warn("[TRADE BRIDGE] Error actualizando degustación en Supabase:", supaErr.message);
+            console.error("[TRADE BRIDGE] Error actualizando degustación en Supabase tras 3 intentos:", supaErr.message);
+            return res.status(503).json({
+              success: false,
+              retryable: true,
+              code: 'PRIMARY_DB_UNAVAILABLE',
+              error: 'No se pudo persistir el retorno de estado en base de datos. Reintenta en unos segundos.'
+            });
           }
         }
 

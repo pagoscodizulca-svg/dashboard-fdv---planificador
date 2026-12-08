@@ -10,6 +10,7 @@ import {
   syncToGoogleSheets,
   setGoogleSheetsWebhookUrl,
   syncToGerenciaDashboard,
+  saveDegustacion,
   DEFAULT_CONFIG,
   formatYMD
 } from '../../src/services/degustacionesService';
@@ -490,6 +491,57 @@ describe('Unit: degustacionesService', () => {
       const sample = { id: 'deg-timeout' } as Degustacion;
       const success = await syncToGerenciaDashboard(sample);
       expect(success).toBe(false);
+    });
+
+    it('saveDegustacion should retry transient 503 and network errors reusing the exact same X-Idempotency-Key', async () => {
+      let attempt = 0;
+      const seenKeys: string[] = [];
+      global.fetch = vi.fn().mockImplementation((_url: string, opts: any) => {
+        attempt++;
+        seenKeys.push(opts?.headers?.['X-Idempotency-Key']);
+        if (attempt === 1) {
+          return Promise.resolve({ ok: false, status: 503, json: () => Promise.resolve({ error: 'Cold start' }) });
+        }
+        if (attempt === 2) {
+          return Promise.reject(new Error('Transient 4G drop'));
+        }
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: () =>
+            Promise.resolve({
+              success: true,
+              data: { id: 'deg-retry-4g-1', sucursal: 'OCCIDENTE', clienteNombre: 'ABASTO 4G', fecha: '2026-12-11' }
+            })
+        });
+      });
+
+      const saved = await saveDegustacion(
+        {
+          id: 'deg-retry-4g-1',
+          sucursal: 'OCCIDENTE',
+          clienteCodigo: 'PDV-4G',
+          clienteNombre: 'ABASTO 4G',
+          vendedorNombre: 'MARIA BRICEÑO',
+          vendedorId: 'MARIA BRICEÑO',
+          ruta: 'MARIA BRICEÑO',
+          fecha: '2026-12-11',
+          turno: 'MAÑANA',
+          hora: '09:00 AM - 01:00 PM',
+          productos: ['MORTADELA'],
+          kilosEstimados: 5,
+          personasEstimadas: 150,
+          requierePromotora: true,
+          materialPop: true,
+          estado: 'SOLICITADA',
+          createdAt: '2026-12-07T20:00:00Z'
+        },
+        'OCCIDENTE'
+      );
+
+      expect(attempt).toBe(3);
+      expect(seenKeys).toEqual(['deg-retry-4g-1', 'deg-retry-4g-1', 'deg-retry-4g-1']);
+      expect(saved.id).toBe('deg-retry-4g-1');
     });
   });
 });

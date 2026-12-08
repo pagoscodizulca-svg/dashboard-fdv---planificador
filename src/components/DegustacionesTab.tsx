@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { 
   Calendar as CalendarIcon, Clock, Users, CheckCircle2, AlertCircle, 
   XCircle, Plus, Search, FileText, ChevronLeft, ChevronRight, 
@@ -114,6 +114,8 @@ export const DegustacionesTab: React.FC<DegustacionesTabProps> = ({
   const [formSubmitting, setFormSubmitting] = useState(false);
   const [formSuccessMessage, setFormSuccessMessage] = useState<string | null>(null);
   const [formErrorMessage, setFormErrorMessage] = useState<string | null>(null);
+  // Clave idempotente estable por borrador: si falla por red y el vendedor reintenta sin cambiar la solicitud, reutiliza el mismo ID (cero duplicados)
+  const pendingDraftIdRef = useRef<{ fingerprint: string; id: string } | null>(null);
   const [catalogos, setCatalogos] = useState<DegustacionCatalogosResponse | null>(null);
   const [productoSearch, setProductoSearch] = useState('');
   const [productoRubroFilter, setProductoRubroFilter] = useState('TODOS');
@@ -602,8 +604,15 @@ export const DegustacionesTab: React.FC<DegustacionesTabProps> = ({
 
     setFormSubmitting(true);
     try {
+      const draftFingerprint = `${effectiveSucursal}|${finalClienteCodigo}|${finalClienteNombre.toUpperCase()}|${formFecha}|${formTurno}|${formProductos.join(',')}`;
+      const submissionId =
+        pendingDraftIdRef.current && pendingDraftIdRef.current.fingerprint === draftFingerprint
+          ? pendingDraftIdRef.current.id
+          : `deg-${Date.now().toString(36)}-${Math.random().toString(36).substring(2, 6)}`;
+      pendingDraftIdRef.current = { fingerprint: draftFingerprint, id: submissionId };
+
       const nueva: Degustacion = {
-        id: `deg-${Date.now().toString(36)}-${Math.random().toString(36).substring(2, 6)}`,
+        id: submissionId,
         sucursal: effectiveSucursal,
         clienteCodigo: finalClienteCodigo,
         clienteNombre: finalClienteNombre.toUpperCase(),
@@ -631,9 +640,10 @@ export const DegustacionesTab: React.FC<DegustacionesTabProps> = ({
       };
 
       const saved = await saveDegustacion(nueva, effectiveSucursal);
+      pendingDraftIdRef.current = null;
       setDegustaciones((prev) => [saved, ...prev.filter((d) => d.id !== saved.id)]);
 
-      setFormSuccessMessage(`¡Degustación para "${nueva.clienteNombre}" agendada con éxito! Redirigiendo a tu historial de seguimiento...`);
+      setFormSuccessMessage(`¡Degustación para "${nueva.clienteNombre}" agendada y sincronizada con Trade Marketing! Redirigiendo a tu historial...`);
       
       // Limpiar campos
       setFormClienteCodigo('');

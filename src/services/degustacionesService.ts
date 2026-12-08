@@ -183,11 +183,29 @@ export function subscribeDegustaciones(
   };
 
   loadFromServer();
-  const pollTimer = setInterval(loadFromServer, 45_000);
+  const pollTimer = setInterval(loadFromServer, 30_000);
+
+  const handleVisibilityOrOnline = () => {
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+    loadFromServer();
+  };
+
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', handleVisibilityOrOnline);
+  }
+  if (typeof window !== 'undefined') {
+    window.addEventListener('online', handleVisibilityOrOnline);
+  }
 
   return () => {
     isActive = false;
     clearInterval(pollTimer);
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', handleVisibilityOrOnline);
+    }
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('online', handleVisibilityOrOnline);
+    }
   };
 }
 
@@ -630,8 +648,56 @@ export async function syncAllDegustacionesToGerencia(
   return { success, failed };
 }
 
+async function fetchWithIdempotentRetry(
+  url: string,
+  options: RequestInit,
+  config: { maxAttempts?: number; timeoutMs?: number; baseDelayMs?: number } = {}
+): Promise<Response> {
+  const maxAttempts = config.maxAttempts ?? 3;
+  const timeoutMs = config.timeoutMs ?? 15_000;
+  const baseDelayMs = config.baseDelayMs ?? 600;
+  let lastError: unknown;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+    try {
+      const response = await fetch(url, {
+        ...options,
+        ...(controller ? { signal: controller.signal } : {})
+      });
+      if (timer) clearTimeout(timer);
+
+      const isRetryableHttp =
+        response.status === 408 ||
+        response.status === 429 ||
+        response.status === 502 ||
+        response.status === 503 ||
+        response.status === 504;
+
+      if (isRetryableHttp && attempt < maxAttempts) {
+        await new Promise((r) => setTimeout(r, baseDelayMs * Math.pow(2, attempt - 1)));
+        continue;
+      }
+      return response;
+    } catch (err) {
+      if (timer) clearTimeout(timer);
+      lastError = err;
+      if (attempt < maxAttempts) {
+        await new Promise((r) => setTimeout(r, baseDelayMs * Math.pow(2, attempt - 1)));
+        continue;
+      }
+    }
+  }
+
+  throw lastError instanceof Error
+    ? lastError
+    : new Error('Sin respuesta del servidor tras reintentos automáticos.');
+}
+
 /**
  * Envía y persiste una degustación hacia Supabase compartido incluyendo explícitamente `sucursal` ('CENTRO' | 'OCCIDENTE').
+ * Reintenta automáticamente ante cortes transitorios de red/4G preservando la misma `X-Idempotency-Key` (cero duplicados).
  */
 export async function saveDegustacion(
   degustacion: Degustacion,
@@ -647,15 +713,19 @@ export async function saveDegustacion(
     sucursal: resolvedSucursal
   };
 
-  const response = await fetch('/api/degustaciones', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'X-Idempotency-Key': payload.id,
-      ...getAuthHeaders({ activeSucursal: resolvedSucursal })
+  const response = await fetchWithIdempotentRetry(
+    '/api/degustaciones',
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Idempotency-Key': payload.id,
+        ...getAuthHeaders({ activeSucursal: resolvedSucursal })
+      },
+      body: JSON.stringify(payload)
     },
-    body: JSON.stringify(payload)
-  });
+    { maxAttempts: 3, timeoutMs: 15_000, baseDelayMs: 600 }
+  );
 
   if (!response.ok) {
     const errBody = await response.json().catch(() => null);
@@ -690,14 +760,18 @@ export async function updateDegustacion(
   activeSucursal?: Sucursal | null
 ): Promise<void> {
   const branch = resolveActiveCacheSucursal(updates.sucursal || activeSucursal);
-  const response = await fetch(`/api/degustaciones/${encodeURIComponent(id)}`, {
-    method: 'PUT',
-    headers: {
-      'Content-Type': 'application/json',
-      ...getAuthHeaders({ activeSucursal: branch })
+  const response = await fetchWithIdempotentRetry(
+    `/api/degustaciones/${encodeURIComponent(id)}`,
+    {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        ...getAuthHeaders({ activeSucursal: branch })
+      },
+      body: JSON.stringify({ ...updates, sucursal: branch })
     },
-    body: JSON.stringify({ ...updates, sucursal: branch })
-  });
+    { maxAttempts: 2, timeoutMs: 12_000, baseDelayMs: 500 }
+  );
 
   if (!response.ok) {
     const errBody = await response.json().catch(() => null);

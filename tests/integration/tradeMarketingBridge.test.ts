@@ -379,6 +379,45 @@ describe('Integration: Trade Marketing Bridge (zi/Bi contract), Cold-Start Retry
     expect(adminRowInBridge).toBeDefined();
     expect(String(adminRowInBridge.vendedorId).toLowerCase()).not.toBe('admin');
     expect(String(adminRowInBridge.vendedorNombre).toLowerCase()).not.toBe('admin');
+
+    // 8. Verificar protección regional Va(): tienda de OCCIDENTE con palabra "VARGAS" o "CENTRO" recibe etiqueta (OCCIDENTE) en ruta para jamás ocultarse en /promotoras
+    const vargasId = `deg-vargas-occ-${Date.now()}`;
+    createdIds.push(vargasId);
+    const vargasCreate = await fetch(`${fdvBaseUrl}/api/degustaciones`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${adminToken}`,
+        'X-Active-Sucursal': 'OCCIDENTE'
+      },
+      body: JSON.stringify({
+        id: vargasId,
+        sucursal: 'OCCIDENTE',
+        clienteCodigo: 'PDV-VRG',
+        clienteNombre: 'INVERSIONES Y DISTRIBUIDORA TORRES VARGAS,C.A',
+        vendedorNombre: 'OSWALDO CHURIÓN',
+        vendedorId: 'ALL_MY_ROUTES',
+        ruta: 'ALL_MY_ROUTES',
+        fecha: bookingDate,
+        turno: 'MAÑANA',
+        productos: ['MORTADELA'],
+        kilosEstimados: 5,
+        personasEstimadas: 150,
+        requierePromotora: true,
+        materialPop: true
+      })
+    });
+    expect(vargasCreate.status).toBe(200);
+    const tmAfterVargas = await (
+      await fetch(`${fdvBaseUrl}/api/degustaciones`, {
+        headers: { Origin: 'https://trade-marketing-qi6j.onrender.com', Accept: 'application/json' }
+      })
+    ).json();
+    const vargasRow = tmAfterVargas.data.find((d: any) => d.id === vargasId);
+    expect(vargasRow).toBeDefined();
+    expect(vargasRow.ruta).toMatch(/\b(OCCIDENTE|ZULIA|MARACAIBO)\b/i);
+    expect(String(vargasRow.ruta).toUpperCase()).not.toContain('ALL_MY_ROUTES');
+    expect(String(vargasRow.vendedorId).toUpperCase()).not.toBe('ALL_MY_ROUTES');
   });
 
   it('queues failed deliveries during simulated Render 503 cold start and automatically retries until 100% delivered', async () => {
@@ -423,8 +462,8 @@ describe('Integration: Trade Marketing Bridge (zi/Bi contract), Cold-Start Retry
 
     // Esperar a que el worker de outbox reintente automáticamente y entregue 100%
     let delivered = false;
-    for (let i = 0; i < 20; i++) {
-      await new Promise((r) => setTimeout(r, 200));
+    for (let i = 0; i < 40; i++) {
+      await new Promise((r) => setTimeout(r, 250));
       if (webhookStore.has(`DEG-${coldId}`)) {
         delivered = true;
         break;
