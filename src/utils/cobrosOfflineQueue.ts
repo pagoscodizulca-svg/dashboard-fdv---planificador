@@ -3,6 +3,7 @@
 
 export interface CobroRecord {
   id: string;
+  sucursal?: string;
   vendedor: string;
   vendedorEmail?: string;
   ruta: string;
@@ -38,6 +39,7 @@ const RELACIONES_STORE_NAME = 'relaciones_historial';
 
 export interface RelacionCobrosRecord {
   id: string;
+  sucursal?: string;
   fecha: string;
   vendedor: string;
   ruta?: string;
@@ -322,6 +324,7 @@ export async function syncCobroToCloud(
       },
       body: JSON.stringify({
         id: record.id,
+        sucursal: record.sucursal || undefined,
         vendedor: record.vendedor,
         vendedorEmail: record.vendedorEmail,
         ruta: record.ruta,

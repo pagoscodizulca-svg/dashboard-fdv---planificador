@@ -19,13 +19,118 @@ export function normalizeSucursal(raw: unknown): Sucursal | null {
     .replace(/^["'\s]+|["'\s]+$/g, '')
     .toUpperCase();
 
-  if (clean === 'CENTRO' || clean === 'SEDE CENTRO' || clean === 'SUCURSAL CENTRO') {
+  if (
+    clean === 'CENTRO' ||
+    clean === 'SEDE CENTRO' ||
+    clean === 'SUCURSAL CENTRO' ||
+    clean === 'REGION CENTRO' ||
+    clean === 'VALENCIA' ||
+    clean === 'SEDE VALENCIA' ||
+    clean === 'SUCURSAL VALENCIA'
+  ) {
     return 'CENTRO';
   }
-  if (clean === 'OCCIDENTE' || clean === 'SEDE OCCIDENTE' || clean === 'SUCURSAL OCCIDENTE') {
+  if (
+    clean === 'OCCIDENTE' ||
+    clean === 'SEDE OCCIDENTE' ||
+    clean === 'SUCURSAL OCCIDENTE' ||
+    clean === 'REGION OCCIDENTE' ||
+    clean === 'ZULIA' ||
+    clean === 'MARACAIBO'
+  ) {
     return 'OCCIDENTE';
   }
   return null;
+}
+
+export const LEGACY_CENTRO_NOTE_TAG = '[SEDE:CENTRO]';
+export const LEGACY_OCCIDENTE_NOTE_TAG = '[SEDE:OCCIDENTE]';
+
+/**
+ * Elimina las etiquetas técnicas internas `[SEDE:CENTRO]` / `[SEDE:OCCIDENTE]`
+ * utilizadas para compatibilidad transitoria cuando la tabla `degustaciones` aún no posee columna `sucursal`.
+ */
+export function stripLegacySucursalTags(rawNotes: unknown): string {
+  return String(rawNotes ?? '')
+    .replace(/^\s*\[SEDE:(CENTRO|OCCIDENTE)\]\s*/gi, '')
+    .replace(/\s*\[SEDE:(CENTRO|OCCIDENTE)\]\s*/gi, ' ')
+    .trim();
+}
+
+/**
+ * Garantiza que el nombre de ruta lleve el marcador regional explícito `(CENTRO)` o `(OCCIDENTE)`
+ * para clasificación exacta en Trade Marketing (`/promotoras`) y lectura legacy determinista.
+ */
+export function tagRouteWithSucursal(rawRuta: unknown, sucursal: Sucursal): string {
+  const base = String(rawRuta ?? '').trim() || (sucursal === 'CENTRO' ? 'VALENCIA CENTRO' : 'RUTA COMERCIAL');
+  if (sucursal === 'CENTRO') {
+    if (/\(\s*CENTRO\s*\)/i.test(base)) return base;
+    if (/\b(CENTRO|CARACAS|VALENCIA|ARAGUA|MARACAY|MIRANDA|CARABOBO)\b/i.test(base)) {
+      return `${base} (CENTRO)`;
+    }
+    return `${base} (CENTRO)`;
+  }
+  if (/\(\s*OCCIDENTE\s*\)/i.test(base) || /\b(OCCIDENTE|ZULIA|MARACAIBO)\b/i.test(base)) {
+    return base;
+  }
+  return `${base} (OCCIDENTE)`;
+}
+
+/**
+ * Prepara una fila legacy (sin columna `sucursal`) para Supabase preservando el aislamiento
+ * determinista de `CENTRO` mediante `ruta` etiquetada `(CENTRO)` y prefijo `[SEDE:CENTRO]` en `notas_trade_marketing`.
+ */
+export function prepareLegacyDegustacionRow<T extends Record<string, any>>(
+  explicitRow: T,
+  sucursal: Sucursal
+): Omit<T, 'sucursal'> {
+  const { sucursal: _omitSuc, ...legacyRow } = explicitRow;
+  if (sucursal === 'CENTRO') {
+    const cleanNotas = stripLegacySucursalTags(legacyRow.notas_trade_marketing);
+    (legacyRow as any).notas_trade_marketing = cleanNotas
+      ? `${LEGACY_CENTRO_NOTE_TAG} ${cleanNotas}`
+      : LEGACY_CENTRO_NOTE_TAG;
+    (legacyRow as any).ruta = tagRouteWithSucursal(legacyRow.ruta, 'CENTRO');
+  }
+  return legacyRow;
+}
+
+/**
+ * Resuelve la sucursal real de un registro persistido en `degustaciones` tanto en esquema multisede
+ * (con columna `sucursal`) como en esquema legacy (sin columna `sucursal`, vía `[SEDE:CENTRO]` o `(CENTRO)` en ruta).
+ */
+export function resolvePersistedDegustacionSucursal(
+  raw: Record<string, any> | null | undefined,
+  fallback: Sucursal = 'OCCIDENTE'
+): Sucursal {
+  if (!raw || typeof raw !== 'object') return fallback;
+
+  const explicit = normalizeSucursal(raw.sucursal);
+  if (explicit) return explicit;
+
+  const notes = `${String(raw.notas_trade_marketing ?? '')} ${String(raw.notasTradeMarketing ?? '')}`;
+  if (/\[SEDE:CENTRO\]/i.test(notes)) return 'CENTRO';
+  if (/\[SEDE:OCCIDENTE\]/i.test(notes)) return 'OCCIDENTE';
+
+  const routeStr = `${String(raw.ruta ?? '')} ${String(raw.zone ?? '')}`
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toUpperCase();
+
+  if (
+    /\(\s*CENTRO\s*\)/.test(routeStr) ||
+    /\b(SEDE\s+CENTRO|SUCURSAL\s+CENTRO|VALENCIA\s+CENTRO|REGION\s+CENTRO)\b/.test(routeStr)
+  ) {
+    return 'CENTRO';
+  }
+  if (
+    /\(\s*OCCIDENTE\s*\)/.test(routeStr) ||
+    /\b(SEDE\s+OCCIDENTE|SUCURSAL\s+OCCIDENTE|REGION\s+OCCIDENTE)\b/.test(routeStr)
+  ) {
+    return 'OCCIDENTE';
+  }
+
+  return fallback;
 }
 
 export function isValidSucursal(raw: unknown): raw is Sucursal {

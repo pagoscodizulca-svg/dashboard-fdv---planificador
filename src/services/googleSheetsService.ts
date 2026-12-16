@@ -1,5 +1,6 @@
 import { VolumenData } from '../types';
 import { isClientActiveInAnyFocusProduct } from '../config/sheetsConfig';
+import { normalizeSucursal } from '../utils/sucursalScope';
 
 export const SERVER_CACHE_TTL_MS = 55 * 1000; // 55 segundos (TTL centralizado en servidor)
 export const DEFAULT_SHEETS_CACHE_TTL_MS = SERVER_CACHE_TTL_MS;
@@ -182,6 +183,15 @@ const readFreshMemory = <T>(map: Map<string, CacheEntry<T>>, cacheKey: string, t
  * Obtiene instantáneamente (0 ms) la instantánea vigente dentro del TTL de sesión (5 min por defecto)
  * sin servir jamás datos caducados indefinidamente.
  */
+const getActiveSucursalCacheTag = (): string => {
+  if (typeof window === 'undefined') return 'OCCIDENTE';
+  try {
+    return normalizeSucursal(localStorage.getItem('dashboard_fdv_sucursal')) || 'OCCIDENTE';
+  } catch {
+    return 'OCCIDENTE';
+  }
+};
+
 export const getCachedSheetsSnapshot = (vendorId?: string): {
   volumen: VolumenData[];
   activacion: any[];
@@ -189,7 +199,7 @@ export const getCachedSheetsSnapshot = (vendorId?: string): {
   lastSyncAt: string | null;
   hasCache: boolean;
 } => {
-  const cacheKey = `${vendorId || 'ALL'}`;
+  const cacheKey = `${getActiveSucursalCacheTag()}::${vendorId || 'ALL'}`;
   const vol =
     readFreshMemory(memVolumen, cacheKey, cacheTtlMs) ||
     readSessionCache<VolumenData[]>(buildCacheStorageKey('vol', cacheKey), cacheTtlMs) ||
@@ -240,7 +250,13 @@ export const clearSheetsCache = (clearPersistent: boolean = false): void => {
 
 export const getAuthHeaders = (): Record<string, string> => {
   const token = typeof window !== 'undefined' ? localStorage.getItem('dashboard_fdv_token') : null;
-  return token ? { Authorization: `Bearer ${token}` } : {};
+  if (!token) return {};
+  const headers: Record<string, string> = { Authorization: `Bearer ${token}` };
+  const activeSuc = getActiveSucursalCacheTag();
+  if (activeSuc) {
+    headers['X-Active-Sucursal'] = activeSuc;
+  }
+  return headers;
 };
 
 interface RetryFetchOptions {
@@ -454,7 +470,7 @@ async function fetchDatasetWithDedup<T>(params: {
     throw createAbortError();
   }
 
-  const cacheKey = `${vendorId || 'ALL'}`;
+  const cacheKey = `${getActiveSucursalCacheTag()}::${vendorId || 'ALL'}`;
   const storageKey = buildCacheStorageKey(type, cacheKey);
 
   if (!force) {

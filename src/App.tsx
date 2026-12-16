@@ -864,6 +864,7 @@ export default function App() {
     setStoredSucursal(nextSucursal);
     setActiveVendedorId('ADMIN');
     localStorage.setItem('dashboard_fdv_active_route', 'ADMIN');
+    clearSheetsCache(false);
   };
 
   // Opciones permitidas en el selector (estrictamente delimitadas por activeSucursal):
@@ -1319,6 +1320,7 @@ export default function App() {
               </span>
               {(['OCCIDENTE', 'CENTRO'] as Sucursal[]).map((suc) => {
                 const isSelected = activeSucursal === suc;
+                const sucLabel = suc === 'CENTRO' ? 'Centro (Valencia)' : 'Occidente (Zulia)';
                 return (
                   <button
                     key={suc}
@@ -1332,7 +1334,7 @@ export default function App() {
                         : 'text-neutral-400 hover:text-white hover:bg-neutral-900'
                     }`}
                   >
-                    {suc}
+                    {sucLabel}
                   </button>
                 );
               })}
@@ -1346,9 +1348,9 @@ export default function App() {
                   : 'bg-emerald-950/50 border-emerald-800/70 text-emerald-300'
               }`}
             >
-              <Building2 className="w-4 h-4 shrink-0" />
+              <ShieldCheck className="w-4 h-4 shrink-0" />
               <span className="text-[11px] font-mono font-bold uppercase tracking-wider">
-                Sede: {activeSucursal}
+                Sede: {activeSucursal === 'CENTRO' ? 'Centro (Valencia)' : 'Occidente (Zulia)'}
               </span>
             </div>
           )}
@@ -1492,7 +1494,9 @@ export default function App() {
           <div className="animate-in fade-in slide-in-from-bottom-2 duration-500 space-y-6">
             {activeTab === 'COBROS_OCR' && (
               <CobrosOCR 
-                clientes={userRole === 'ADMIN' && activeVendedorId === 'ADMIN' ? activacionData : filteredActivacion} 
+                key={`cobros-${activeSucursal}`}
+                activeSucursal={activeSucursal}
+                clientes={filteredActivacion} 
                 currentVendedor={userRole === 'ADMIN' ? (activeVendedorId === 'ADMIN' ? 'ADMIN' : activeVendedorDisplayName) : (currentVendorProfile?.displayName || loggedInVendor)}
               />
             )}
@@ -1500,6 +1504,7 @@ export default function App() {
               <DegustacionesTab 
                 userRole={userRole}
                 activeSucursal={activeSucursal}
+                onChangeSucursal={userRole === 'ADMIN' ? handleAdminSucursalChange : undefined}
                 vendedorName={
                   userRole === 'ADMIN'
                     ? (activeVendedorId === 'ADMIN' ? `GERENCIA TRADE MARKETING (${activeSucursal})` : activeVendedorDisplayName)

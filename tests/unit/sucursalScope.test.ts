@@ -4,7 +4,11 @@ import {
   isValidSucursal,
   assertValidSucursal,
   inferSucursalFromLegacyMetadata,
-  validateCrossBranchSubmission
+  validateCrossBranchSubmission,
+  prepareLegacyDegustacionRow,
+  resolvePersistedDegustacionSucursal,
+  stripLegacySucursalTags,
+  tagRouteWithSucursal
 } from '../../src/utils/sucursalScope';
 import {
   checkDateAvailability,
@@ -45,6 +49,47 @@ describe('Unit: Multisede Sucursal Scope & Zero-Trust Cross-Branch Guards', () =
       expect(inferSucursalFromLegacyMetadata(undefined, 'VALENCIA CARABOBO')).toBe('CENTRO');
       expect(inferSucursalFromLegacyMetadata(undefined, 'MARACAIBO ZULIA')).toBe('OCCIDENTE');
       expect(inferSucursalFromLegacyMetadata('CENTRO', 'ZULIA')).toBe('CENTRO');
+      expect(normalizeSucursal('VALENCIA')).toBe('CENTRO');
+      expect(normalizeSucursal('SEDE VALENCIA')).toBe('CENTRO');
+      expect(normalizeSucursal('ZULIA')).toBe('OCCIDENTE');
+      expect(normalizeSucursal('MARACAIBO')).toBe('OCCIDENTE');
+    });
+
+    it('tags and resolves legacy CENTRO/OCCIDENTE rows deterministically without sucursal column', () => {
+      const legacyCentro = prepareLegacyDegustacionRow(
+        {
+          id: 'deg-val-01',
+          sucursal: 'CENTRO',
+          ruta: 'RUTA VALENCIA 01',
+          notas_trade_marketing: 'Agendada en Valencia'
+        },
+        'CENTRO'
+      );
+      expect('sucursal' in legacyCentro).toBe(false);
+      expect(legacyCentro.ruta).toContain('(CENTRO)');
+      expect(legacyCentro.notas_trade_marketing).toContain('[SEDE:CENTRO]');
+      expect(resolvePersistedDegustacionSucursal(legacyCentro)).toBe('CENTRO');
+      expect(stripLegacySucursalTags(legacyCentro.notas_trade_marketing)).toBe('Agendada en Valencia');
+
+      // Incluso si Trade Marketing sobrescribe notas_trade_marketing sin tag, ruta mantiene (CENTRO)
+      const afterTradeUpdate = {
+        ...legacyCentro,
+        notas_trade_marketing: 'Aprobada por Trade Marketing'
+      };
+      expect(resolvePersistedDegustacionSucursal(afterTradeUpdate)).toBe('CENTRO');
+
+      const legacyOcc = prepareLegacyDegustacionRow(
+        {
+          id: 'deg-occ-01',
+          sucursal: 'OCCIDENTE',
+          ruta: 'OSCAR ORTIZ',
+          notas_trade_marketing: ''
+        },
+        'OCCIDENTE'
+      );
+      expect(resolvePersistedDegustacionSucursal(legacyOcc)).toBe('OCCIDENTE');
+      expect(tagRouteWithSucursal('OSCAR ORTIZ', 'OCCIDENTE')).toContain('(OCCIDENTE)');
+      expect(tagRouteWithSucursal('VALENCIA NORTE', 'CENTRO')).toContain('(CENTRO)');
     });
   });
 

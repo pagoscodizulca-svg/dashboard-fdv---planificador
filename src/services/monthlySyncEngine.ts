@@ -1,6 +1,7 @@
 import crypto from 'crypto';
 import bcrypt from 'bcryptjs';
 import { normalizeVendorKey, resolveCanonicalRouteKey } from '../utils/vendorKeyNormalizer';
+import { normalizeSucursal, type Sucursal } from '../utils/sucursalScope';
 
 export interface SyncAuditLogEntry {
   severity: 'INFO' | 'WARN' | 'ERROR' | 'CRITICAL';
@@ -344,7 +345,7 @@ const PROCESS_HMAC_KEY = crypto.randomBytes(32);
  * hasheando con `bcrypt(12)` en memoria. JAMÁS expone ni retorna la contraseña en texto plano.
  */
 export async function buildHashedUsersForSupabase(
-  rawUsers: Array<{ usuario: string; cedula: string; rol: string; vendorId: string }>,
+  rawUsers: Array<{ usuario: string; cedula: string; rol: string; vendorId: string; sucursal?: Sucursal | string }>,
   supervisorSet: Set<string>
 ): Promise<
   Array<{
@@ -356,6 +357,7 @@ export async function buildHashedUsersForSupabase(
     activo: boolean;
     vendor_key: string;
     route_key: string;
+    sucursal?: Sucursal;
   }>
 > {
   const out = [];
@@ -373,6 +375,7 @@ export async function buildHashedUsersForSupabase(
         : rawRol === 'SUPERVISOR' || supervisorSet.has(vendorKey)
           ? 'SUPERVISOR'
           : 'VENDEDOR';
+    const parsedSucursal = normalizeSucursal(u.sucursal);
 
     let passwordHash: string;
     if (rawPwd.startsWith('$2')) {
@@ -399,7 +402,8 @@ export async function buildHashedUsersForSupabase(
       nombre_completo: username,
       activo: true,
       vendor_key: vendorKey,
-      route_key: routeKey
+      route_key: routeKey,
+      ...(parsedSucursal ? { sucursal: parsedSucursal } : {})
     });
   }
   return out;

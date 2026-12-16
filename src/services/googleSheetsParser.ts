@@ -1,4 +1,5 @@
 import { VolumenData } from '../types';
+import { normalizeSucursal, type Sucursal } from '../utils/sucursalScope';
 import { clasificarRubro, clasificarRubroServerLabel, RUBROS_ACTIVOS_CONFIG, type RubroCodigo } from '../lib/rubros';
 import { SUPERVISOR_SUMMARY_COLUMNS, normalizeVendorName } from '../utils/vendorRoutes';
 import { normalizeVendorKey, resolveCanonicalRouteKey } from '../utils/vendorKeyNormalizer';
@@ -425,6 +426,7 @@ export interface ParsedWorkbookResult {
     cedula: string;
     rol: string;
     vendorId: string;
+    sucursal?: Sucursal;
   }>;
   degustacionesRows: Array<Record<string, any>>;
   metrics: Record<string, SheetTabMetrics>;
@@ -1894,7 +1896,8 @@ export function parseWorkbookFull(
           usuario: ['usuario', 'username', 'nombre'],
           cedula: ['contrasena', 'cedula', 'password', 'clave'],
           rol: ['rol', 'role', 'perfil'],
-          vendorId: ['id_del_vendedor', 'vendor_id', 'id_vendedor', 'id']
+          vendorId: ['id_del_vendedor', 'vendor_id', 'id_vendedor', 'id'],
+          sucursal: ['sucursal', 'sede', 'region']
         },
         { usuario: 0, cedula: 1, rol: 2, vendorId: 3 }
       );
@@ -1916,12 +1919,14 @@ export function parseWorkbookFull(
           });
           continue;
         }
+        const parsedSucursal = cols.sucursal >= 0 ? normalizeSucursal(row[cols.sucursal]) : null;
         tabMetric.validRecordsRead++;
         usuariosRows.push({
           usuario,
           cedula,
           rol: String(row[cols.rol] || 'Vendedor').trim(),
-          vendorId: String(row[cols.vendorId] ?? '').trim()
+          vendorId: String(row[cols.vendorId] ?? '').trim(),
+          ...(parsedSucursal ? { sucursal: parsedSucursal } : {})
         });
       }
     }

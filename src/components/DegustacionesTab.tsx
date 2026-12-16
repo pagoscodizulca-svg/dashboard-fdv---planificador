@@ -3,7 +3,7 @@ import {
   Calendar as CalendarIcon, Clock, Users, CheckCircle2, AlertCircle, 
   XCircle, Plus, Search, FileText, ChevronLeft, ChevronRight, 
   Download, Phone, UserCheck, Package, 
-  Send, Sparkles, MessageSquare, Shield, Check, X, Building2,
+  Send, Sparkles, MessageSquare, Shield, Lock, MapPin, Check, X, Building2,
   CalendarCheck, Clock3, AlertTriangle, UserPlus, FileCheck2, RefreshCw
 } from 'lucide-react';
 import jsPDF from 'jspdf';
@@ -40,6 +40,7 @@ import { normalizeSucursal } from '../utils/sucursalScope';
 interface DegustacionesTabProps {
   userRole: Role;
   activeSucursal?: Sucursal;
+  onChangeSucursal?: (sucursal: Sucursal) => void;
   vendedorName: string;
   activeVendedorId: string;
   clientesAsignados?: any[];
@@ -59,12 +60,15 @@ const PRODUCTOS_CATALOGO = [
 export const DegustacionesTab: React.FC<DegustacionesTabProps> = ({
   userRole,
   activeSucursal,
+  onChangeSucursal,
   vendedorName,
   activeVendedorId,
   clientesAsignados = []
 }) => {
   const effectiveSucursal: Sucursal =
     normalizeSucursal(activeSucursal) || getStoredSucursal() || 'OCCIDENTE';
+  const isCentro = effectiveSucursal === 'CENTRO';
+  const sucursalDisplayLabel = isCentro ? 'Centro (Valencia)' : 'Occidente (Zulia)';
   const isManager = userRole === 'ADMIN' || userRole === 'COORDINADORA';
 
   // Sub-tabs unificadas: Disponibilidad, Agendar, Historial
@@ -493,6 +497,8 @@ export const DegustacionesTab: React.FC<DegustacionesTabProps> = ({
     }
 
     // Validación Zero-Trust en origen: exigir tienda catalogada perteneciente estrictamente a effectiveSucursal
+    // (Cuando la sede CENTRO aún no tiene catálogo cargado en Supabase, permite registro manual etiquetado CENTRO)
+    const allowManualCentroStore = effectiveSucursal === 'CENTRO' && availableClientes.length === 0;
     const matchedStore = availableClientes.find((c) => {
       if (normalizeSucursal(c.sucursal) !== effectiveSucursal) return false;
       const cCode = c.codigo.replace(/^[#\s]+/, '').trim().toUpperCase();
@@ -504,15 +510,22 @@ export const DegustacionesTab: React.FC<DegustacionesTabProps> = ({
       return false;
     });
 
-    if (!matchedStore) {
+    if (!matchedStore && !allowManualCentroStore) {
       setFormErrorMessage(
         `Debes seleccionar una tienda válida del catálogo oficial de tu sucursal (${effectiveSucursal}). No se permiten tiendas no catalogadas ni de otra sede.`
       );
       return;
     }
 
-    const finalClienteNombre = matchedStore.nombre.trim();
-    const finalClienteCodigo = matchedStore.codigo.trim();
+    if (allowManualCentroStore && !rawNombreInput) {
+      setFormErrorMessage('Ingresa el nombre del Punto de Venta de la sede Centro (Valencia) para agendar la degustación.');
+      return;
+    }
+
+    const finalClienteNombre = matchedStore ? matchedStore.nombre.trim() : rawNombreInput.trim();
+    const finalClienteCodigo = matchedStore
+      ? matchedStore.codigo.trim()
+      : (rawCodigoInput || `CEN-${rawNombreInput.toUpperCase().replace(/[^A-Z0-9]+/g, '').slice(0, 8) || 'PDV'}`);
 
     if (!formFecha) {
       setFormErrorMessage('Debes seleccionar una fecha para la degustación.');
@@ -589,16 +602,16 @@ export const DegustacionesTab: React.FC<DegustacionesTabProps> = ({
     );
 
     const concreteRuta =
-      (matchedStore.ruta && matchedStore.ruta !== 'ALL_MY_ROUTES' ? matchedStore.ruta.trim() : '') ||
+      (matchedStore?.ruta && matchedStore.ruta !== 'ALL_MY_ROUTES' ? matchedStore.ruta.trim() : '') ||
       (!isSyntheticRouteSelector ? activeVendedorId.trim() : '') ||
       matchedVendorCat?.ruta ||
       matchedVendorCat?.rutas?.[0] ||
       catalogos?.rutas?.[0]?.id ||
-      vendedorName.trim().toUpperCase();
+      (effectiveSucursal === 'CENTRO' ? 'VALENCIA CENTRO' : vendedorName.trim().toUpperCase());
 
     const concreteVendedorId =
       matchedVendorCat?.id ||
-      (matchedStore.vendedorId && matchedStore.vendedorId !== 'ALL_MY_ROUTES' ? matchedStore.vendedorId.trim() : '') ||
+      (matchedStore?.vendedorId && matchedStore.vendedorId !== 'ALL_MY_ROUTES' ? matchedStore.vendedorId.trim() : '') ||
       (!isSyntheticRouteSelector ? activeVendedorId.trim() : '') ||
       vendedorName.trim().toUpperCase();
 
@@ -807,25 +820,142 @@ export const DegustacionesTab: React.FC<DegustacionesTabProps> = ({
 
   return (
     <div className="space-y-6">
+
+      {/* PESTAÑAS REGIONALES SEPARADAS: OCCIDENTE (ZULIA) vs CENTRO (VALENCIA) */}
+      <div
+        data-testid="degustaciones-regional-tabs"
+        className="bg-neutral-950 border border-neutral-800 rounded-2xl p-2 sm:p-2.5 shadow-lg"
+      >
+        {userRole === 'ADMIN' && onChangeSucursal ? (
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+            <button
+              type="button"
+              data-testid="tab-sucursal-occidente"
+              onClick={() => onChangeSucursal('OCCIDENTE')}
+              className={`flex items-center justify-between gap-3 px-4 py-3 rounded-xl border text-left transition-all cursor-pointer ${
+                !isCentro
+                  ? 'bg-emerald-950/70 border-emerald-500/80 text-white shadow-md shadow-emerald-950/60'
+                  : 'bg-neutral-900/50 border-neutral-800/80 text-neutral-400 hover:text-white hover:border-neutral-700'
+              }`}
+            >
+              <div className="flex items-center gap-3 min-w-0">
+                <div className={`w-9 h-9 rounded-lg flex items-center justify-center border shrink-0 ${
+                  !isCentro ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-300' : 'bg-neutral-900 border-neutral-800 text-neutral-500'
+                }`}>
+                  <MapPin className="w-4 h-4" />
+                </div>
+                <div className="min-w-0">
+                  <span className="block text-xs sm:text-sm font-sans font-extrabold uppercase tracking-wide truncate">
+                    Pestaña Occidente
+                  </span>
+                  <span className="block text-[10px] font-mono text-neutral-400 truncate">
+                    Zulia · Maracaibo · Falcón
+                  </span>
+                </div>
+              </div>
+              <span className={`text-[10px] font-mono font-bold uppercase px-2.5 py-1 rounded-full border shrink-0 ${
+                !isCentro
+                  ? 'bg-emerald-500/20 border-emerald-400/60 text-emerald-200'
+                  : 'bg-neutral-900 border-neutral-800 text-neutral-500'
+              }`}>
+                {!isCentro ? 'Activa' : 'Cambiar'}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              data-testid="tab-sucursal-centro"
+              onClick={() => onChangeSucursal('CENTRO')}
+              className={`flex items-center justify-between gap-3 px-4 py-3 rounded-xl border text-left transition-all cursor-pointer ${
+                isCentro
+                  ? 'bg-sky-950/70 border-sky-500/80 text-white shadow-md shadow-sky-950/60'
+                  : 'bg-neutral-900/50 border-neutral-800/80 text-neutral-400 hover:text-white hover:border-neutral-700'
+              }`}
+            >
+              <div className="flex items-center gap-3 min-w-0">
+                <div className={`w-9 h-9 rounded-lg flex items-center justify-center border shrink-0 ${
+                  isCentro ? 'bg-sky-500/20 border-sky-400/50 text-sky-300' : 'bg-neutral-900 border-neutral-800 text-neutral-500'
+                }`}>
+                  <MapPin className="w-4 h-4" />
+                </div>
+                <div className="min-w-0">
+                  <span className="block text-xs sm:text-sm font-sans font-extrabold uppercase tracking-wide truncate">
+                    Pestaña Centro (Valencia)
+                  </span>
+                  <span className="block text-[10px] font-mono text-neutral-400 truncate">
+                    Valencia · Carabobo · Región Centro
+                  </span>
+                </div>
+              </div>
+              <span className={`text-[10px] font-mono font-bold uppercase px-2.5 py-1 rounded-full border shrink-0 ${
+                isCentro
+                  ? 'bg-sky-500/20 border-sky-400/60 text-sky-200'
+                  : 'bg-neutral-900 border-neutral-800 text-neutral-500'
+              }`}>
+                {isCentro ? 'Activa' : 'Cambiar'}
+              </span>
+            </button>
+          </div>
+        ) : (
+          <div
+            data-testid={isCentro ? 'locked-tab-sucursal-centro' : 'locked-tab-sucursal-occidente'}
+            className={`flex flex-wrap items-center justify-between gap-3 px-4 py-3 rounded-xl border ${
+              isCentro
+                ? 'bg-sky-950/50 border-sky-700/70 text-sky-100'
+                : 'bg-emerald-950/50 border-emerald-700/70 text-emerald-100'
+            }`}
+          >
+            <div className="flex items-center gap-3">
+              <div className={`w-9 h-9 rounded-lg flex items-center justify-center border shrink-0 ${
+                isCentro ? 'bg-sky-500/20 border-sky-400/50 text-sky-300' : 'bg-emerald-500/20 border-emerald-400/50 text-emerald-300'
+              }`}>
+                <MapPin className="w-4 h-4" />
+              </div>
+              <div>
+                <span className="block text-xs sm:text-sm font-sans font-extrabold uppercase tracking-wide">
+                  Pestaña {sucursalDisplayLabel}
+                </span>
+                <span className="block text-[10px] font-mono opacity-80">
+                  {isCentro
+                    ? 'Valencia · Carabobo · Envío exclusivo a Trade Marketing (Centro)'
+                    : 'Zulia · Maracaibo · Envío exclusivo a Trade Marketing (Occidente)'}
+                </span>
+              </div>
+            </div>
+            <span className={`inline-flex items-center gap-1.5 text-[10px] font-mono font-bold uppercase px-2.5 py-1 rounded-full border ${
+              isCentro
+                ? 'bg-sky-900/60 border-sky-600/70 text-sky-200'
+                : 'bg-emerald-900/60 border-emerald-600/70 text-emerald-200'
+            }`}>
+              <Lock className="w-3 h-3" />
+              Acceso exclusivo a tu sucursal
+            </span>
+          </div>
+        )}
+      </div>
       
       {/* BANNER PRINCIPAL: DEGUSTACIONES */}
       <div className="bg-neutral-950 border border-neutral-800 rounded-2xl p-5 md:p-6 shadow-xl relative overflow-hidden">
-        <div className="absolute top-0 left-0 w-full h-1 bg-gradient-to-r from-red-600 via-amber-500 to-emerald-500" />
+        <div className={`absolute top-0 left-0 w-full h-1 bg-gradient-to-r ${
+          isCentro ? 'from-sky-500 via-cyan-400 to-blue-600' : 'from-red-600 via-amber-500 to-emerald-500'
+        }`} />
         
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
           <div className="flex items-start sm:items-center gap-3 sm:gap-4">
-            <div className="w-10 h-10 sm:w-12 sm:h-12 rounded-xl bg-red-600/20 border border-red-500/30 flex items-center justify-center shrink-0 mt-0.5 sm:mt-0">
-              <Sparkles className="w-5 h-5 sm:w-6 sm:h-6 text-red-500" />
+            <div className={`w-10 h-10 sm:w-12 sm:h-12 rounded-xl border flex items-center justify-center shrink-0 mt-0.5 sm:mt-0 ${
+              isCentro ? 'bg-sky-600/20 border-sky-500/40' : 'bg-red-600/20 border-red-500/30'
+            }`}>
+              <Sparkles className={`w-5 h-5 sm:w-6 sm:h-6 ${isCentro ? 'text-sky-400' : 'text-red-500'}`} />
             </div>
             <div>
               <div className="flex flex-wrap items-center gap-2 mb-1">
                 <h1 className="text-lg sm:text-xl md:text-2xl font-sans font-bold text-white tracking-tight">
-                  Módulo de Degustaciones
+                  Módulo de Degustaciones — {sucursalDisplayLabel}
                 </h1>
                 <span
                   data-testid="degustaciones-sucursal-badge"
                   className={`text-[10px] font-mono uppercase px-2.5 py-0.5 rounded-full border font-bold ${
-                    effectiveSucursal === 'CENTRO'
+                    isCentro
                       ? 'bg-sky-950/70 border-sky-700 text-sky-300'
                       : 'bg-emerald-950/70 border-emerald-700 text-emerald-300'
                   }`}
@@ -845,7 +975,7 @@ export const DegustacionesTab: React.FC<DegustacionesTabProps> = ({
                 </span>
               </div>
               <p className="text-xs sm:text-sm text-neutral-400">
-                Agendamiento multisede ({effectiveSucursal}): Jueves, Viernes y Sábados | Cierre Lunes 5:00 PM | Máx. 5 por vendedor/semana | 18 cupos diarios ({effectiveSucursal}).
+                Agendamiento multisede ({sucursalDisplayLabel}): Jueves, Viernes y Sábados | Cierre Lunes 5:00 PM | Máx. 5 por vendedor/semana | 18 cupos diarios ({effectiveSucursal}) → Trade Marketing.
               </p>
             </div>
           </div>
@@ -1033,12 +1163,29 @@ export const DegustacionesTab: React.FC<DegustacionesTabProps> = ({
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <h3 className="text-xs font-sans font-bold text-red-400 uppercase tracking-wider flex items-center gap-1.5">
                   <Building2 className="w-4 h-4" />
-                  1. Selección de Tienda / Cliente (Sede {effectiveSucursal})
+                  1. Selección de Tienda / Cliente (Sede {sucursalDisplayLabel})
                 </h3>
-                <span className="text-[11px] font-mono font-bold text-neutral-300 bg-neutral-950 border border-neutral-800 px-2.5 py-1 rounded-lg">
-                  {availableClientes.length} tiendas autorizadas ({effectiveSucursal})
+                <span className={`text-[11px] font-mono font-bold px-2.5 py-1 rounded-lg border ${
+                  isCentro
+                    ? 'text-sky-300 bg-sky-950/50 border-sky-800/70'
+                    : 'text-neutral-300 bg-neutral-950 border-neutral-800'
+                }`}>
+                  {availableClientes.length > 0
+                    ? `${availableClientes.length} tiendas autorizadas (${effectiveSucursal})`
+                    : isCentro
+                      ? 'Registro manual habilitado (Valencia · CENTRO)'
+                      : `0 tiendas autorizadas (${effectiveSucursal})`}
                 </span>
               </div>
+
+              {isCentro && availableClientes.length === 0 && (
+                <div className="p-3 bg-sky-950/40 border border-sky-800/60 rounded-xl text-sky-200 text-xs flex items-start gap-2.5">
+                  <MapPin className="w-4 h-4 text-sky-400 shrink-0 mt-0.5" />
+                  <span>
+                    La maestra de clientes de <strong>Centro (Valencia)</strong> aún no ha sido cargada. Mientras la incorporas, puedes escribir el nombre del Punto de Venta y el código (opcional) para enviarlo de inmediato a Trade Marketing bajo la bandeja de <strong>CENTRO</strong> sin mezclarse con Occidente.
+                  </span>
+                </div>
+              )}
 
               <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
                 {/* LÍNEA 1: CÓDIGO DEL CLIENTE (Búsqueda y carga automática) */}

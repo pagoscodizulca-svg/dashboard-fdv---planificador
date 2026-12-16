@@ -158,7 +158,12 @@ import { DEFAULT_VENDOR_BCRYPT_CREDENTIALS } from './src/services/defaultUserHas
 import { canAccessAlkosto, ALKOSTO_ACCESS_DENIED_MESSAGE } from './src/utils/alkostoPermissions';
 import {
   normalizeSucursal,
+  prepareLegacyDegustacionRow,
+  resolvePersistedDegustacionSucursal,
+  stripLegacySucursalTags,
+  tagRouteWithSucursal,
   validateCrossBranchSubmission,
+  LEGACY_CENTRO_NOTE_TAG,
   type Sucursal
 } from './src/utils/sucursalScope';
 import {
@@ -172,6 +177,7 @@ import {
   lookupStoreGlobalSucursal,
   lookupVendorGlobalSucursal
 } from './src/services/tradeMultisedeService';
+import { fetchCentroReadOnlyCatalog } from './src/services/centroReadOnlyCatalogService';
 import { collection, doc, getDocs, setDoc, getDoc, deleteDoc } from 'firebase/firestore';
 import { createClient } from '@supabase/supabase-js';
 import jwt from 'jsonwebtoken';
@@ -605,7 +611,7 @@ async function startServer() {
   // Caché en memoria de hashes bcrypt provenientes de la pestaña "Usuarios" del Google Sheet (sincronizada cada 60s, cero texto plano)
   const liveSheetUsersHashCache = new Map<
     string,
-    { username: string; passwordHash: string; role: 'ADMIN' | 'SUPERVISOR' | 'VENDEDOR'; vendorId: string }
+    { username: string; passwordHash: string; role: 'ADMIN' | 'SUPERVISOR' | 'VENDEDOR'; vendorId: string; sucursal?: Sucursal }
   >();
   let lastUsuariosSheetDigest = '';
   // Caché efímera HMAC-SHA256 de digestos verificados (TTL 5 min, cero credenciales en texto plano) para acelerar logins concurrentes en Render Free Tier
@@ -832,10 +838,11 @@ async function startServer() {
         return res.status(401).json({ success: false, error: 'Contraseña incorrecta' });
       }
 
+      const credsSucursal = 'sucursal' in creds ? normalizeSucursal((creds as any).sucursal) : null;
       const localSucursal: Sucursal =
         creds.role === 'ADMIN'
-          ? (normalizeSucursal(req.body?.sucursal) || 'OCCIDENTE')
-          : (getSupervisorProfile(matchedCanonicalKey)?.sucursal || getVendorProfile(matchedCanonicalKey).sucursal || 'OCCIDENTE');
+          ? (normalizeSucursal(req.body?.sucursal) || credsSucursal || 'OCCIDENTE')
+          : (credsSucursal || getSupervisorProfile(matchedCanonicalKey)?.sucursal || getVendorProfile(matchedCanonicalKey).sucursal || 'OCCIDENTE');
 
       const token = jwt.sign(
         {
@@ -896,7 +903,7 @@ async function startServer() {
 
   function normalizeDegustacionRecord(raw: any, fallbackSucursal?: Sucursal): any {
     const cleanId = String(raw.id || raw.degustacionId || '').replace(/^DEG-/, '');
-    const resolvedSucursal = normalizeSucursal(raw.sucursal) || fallbackSucursal || 'OCCIDENTE';
+    const resolvedSucursal = resolvePersistedDegustacionSucursal(raw, fallbackSucursal || 'OCCIDENTE');
     return {
       id: cleanId,
       sucursal: resolvedSucursal,
@@ -921,7 +928,7 @@ async function startServer() {
       telefonoContacto: raw.telefonoContacto || raw.telefono_contacto || '',
       observaciones: raw.observaciones || '',
       estado: raw.estado || 'SOLICITADA',
-      notasTradeMarketing: raw.notasTradeMarketing || raw.notas_trade_marketing || '',
+      notasTradeMarketing: stripLegacySucursalTags(raw.notasTradeMarketing || raw.notas_trade_marketing || ''),
       resultado: raw.resultado || null,
       createdAt: raw.createdAt || raw.created_at || new Date().toISOString()
     };
@@ -1257,12 +1264,11 @@ async function startServer() {
           !tradeSupabaseCfg.strictSucursalColumn && degustacionesTableHasSucursalColumn === false;
 
         if (skipSucursalQueryOnLegacy) {
-          // BD legacy confirmada sin columna sucursal: consultar directo solo para OCCIDENTE (0 filas para CENTRO)
-          if (scopeSucursal === 'OCCIDENTE') {
-            const legacyRes = await fetchPaginatedDegustacionesRows(activeClient, scopeSucursal, false);
-            if (!legacyRes.error && Array.isArray(legacyRes.rows)) {
-              supaList = legacyRes.rows;
-            }
+          // BD legacy sin columna sucursal: consultar una vez y particionar ESTRICTAMENTE por marcador determinista
+          // (`resolvePersistedDegustacionSucursal`: CENTRO solo ve [SEDE:CENTRO]/(CENTRO); OCCIDENTE solo ve OCCIDENTE)
+          const legacyRes = await fetchPaginatedDegustacionesRows(activeClient, scopeSucursal, false);
+          if (!legacyRes.error && Array.isArray(legacyRes.rows)) {
+            supaList = legacyRes.rows;
           }
         } else {
           const primaryRes = await fetchPaginatedDegustacionesRows(activeClient, scopeSucursal, true);
@@ -1275,20 +1281,18 @@ async function startServer() {
             /sucursal|schema cache|42703|PGRST204/i.test(String(primaryRes.error.message || primaryRes.error.code || ''))
           ) {
             degustacionesTableHasSucursalColumn = false;
-            if (scopeSucursal === 'OCCIDENTE') {
-              // Compatibilidad transitoria solo para OCCIDENTE si la BD legacy aún no tiene columna sucursal
-              // (NUNCA exponer filas legacy de Occidente a una sesión de CENTRO)
-              const legacyRes = await fetchPaginatedDegustacionesRows(activeClient, scopeSucursal, false);
-              if (!legacyRes.error && Array.isArray(legacyRes.rows)) {
-                supaList = legacyRes.rows;
-              }
+            // Compatibilidad multisede segura en BD legacy sin columna `sucursal`:
+            // se lee y se aisla estrictamente por `resolvePersistedDegustacionSucursal` (cero fuga cruzada CENTRO <-> OCCIDENTE)
+            const legacyRes = await fetchPaginatedDegustacionesRows(activeClient, scopeSucursal, false);
+            if (!legacyRes.error && Array.isArray(legacyRes.rows)) {
+              supaList = legacyRes.rows;
             }
           }
         }
 
         if (Array.isArray(supaList)) {
           for (const row of supaList) {
-            const rowBranch = normalizeSucursal(row.sucursal) || 'OCCIDENTE';
+            const rowBranch = resolvePersistedDegustacionSucursal(row, 'OCCIDENTE');
             if (rowBranch !== scopeSucursal) continue;
             const norm = normalizeDegustacionRecord(row, scopeSucursal);
             if (norm.id && !EXCLUDED_TEST_DEG_IDS.has(norm.id) && !norm.id.startsWith('test-')) {
@@ -1301,7 +1305,7 @@ async function startServer() {
 
     for (const [memId, memRecord] of degustacionesMemoryStore.entries()) {
       if (memId && !EXCLUDED_TEST_DEG_IDS.has(memId) && !memId.startsWith('test-')) {
-        const memBranch = normalizeSucursal(memRecord.sucursal) || 'OCCIDENTE';
+        const memBranch = resolvePersistedDegustacionSucursal(memRecord, 'OCCIDENTE');
         if (memBranch === scopeSucursal) {
           mapById.set(memId, normalizeDegustacionRecord(memRecord, scopeSucursal));
         }
@@ -1365,9 +1369,31 @@ async function startServer() {
         fetchProductosNacionales(scopedClient)
       ]);
 
-      if (vendedores.length > 0) {
+      let finalClientes = clientesRes.items;
+      let finalRutas = rutas;
+      let finalVendedores = vendedores;
+
+      // Si es sede CENTRO y la tabla primaria aún no tiene cartera, consultar conector 100% SOLO LECTURA (si está configurado)
+      if (targetSucursal === 'CENTRO' && (finalClientes.length === 0 || finalVendedores.length === 0)) {
+        try {
+          const roCentro = await fetchCentroReadOnlyCatalog(process.env);
+          if (roCentro.accessible) {
+            if (finalClientes.length === 0 && roCentro.clientes.length > 0) {
+              finalClientes = roCentro.clientes;
+            }
+            if (finalVendedores.length === 0 && roCentro.vendedores.length > 0) {
+              finalVendedores = roCentro.vendedores;
+            }
+            if (finalRutas.length === 0 && roCentro.rutas.length > 0) {
+              finalRutas = roCentro.rutas;
+            }
+          }
+        } catch {}
+      }
+
+      if (finalVendedores.length > 0) {
         hydrateVendorProfilesFromMasterCatalog(
-          vendedores.map((v) => ({
+          finalVendedores.map((v) => ({
             username: v.username,
             nombre: v.nombre,
             ruta: v.ruta,
@@ -1382,9 +1408,9 @@ async function startServer() {
       return res.json({
         success: true,
         sucursal: targetSucursal,
-        clientes: clientesRes.items,
-        rutas,
-        vendedores,
+        clientes: finalClientes,
+        rutas: finalRutas,
+        vendedores: finalVendedores,
         productos
       });
     } catch (err: any) {
@@ -1631,9 +1657,10 @@ async function startServer() {
       ? item.productos.join(', ')
       : (item.productos || 'MORTADELA');
 
+    const normSucursal = resolvePersistedDegustacionSucursal(item, 'OCCIDENTE');
     const vendedorName = String(item.vendedorNombre || 'VENDEDOR COMERCIAL').trim();
     const clientName = String(item.clienteNombre || 'Punto de Venta').trim();
-    const zoneName = String(item.ruta || item.vendedorId || vendedorName || 'Ruta Comercial').trim();
+    const zoneName = tagRouteWithSucursal(item.ruta || item.vendedorId || vendedorName || 'Ruta Comercial', normSucursal);
     const kilosNum = Number(item.kilosEstimados) || 5;
     const targetNum = Number(item.personasEstimadas) || 150;
 
@@ -1667,11 +1694,9 @@ async function startServer() {
       : `Agendada por ${vendedorName}. Kilos: ${kilosNum}. Personas: ${targetNum}.`;
     const fullComments = `${contactPrefix}${bodyNote}`.trim();
 
-    const normSucursal = normalizeSucursal(item.sucursal);
-
     return {
       id: recordId,
-      ...(normSucursal ? { sucursal: normSucursal } : {}),
+      sucursal: normSucursal,
       date: dmyDate,
       time: timeStr,
       activity: `Degustación ${productStr} - Solicitada por ${vendedorName}`,
@@ -2656,12 +2681,14 @@ async function startServer() {
           const skipSucColKnownLegacy =
             !customRpc &&
             !tradeSupabaseCfg.strictSucursalColumn &&
-            authoritativeSucursal === 'OCCIDENTE' &&
             degustacionesTableHasSucursalColumn === false;
 
           let supaErr: any = null;
           if (skipSucColKnownLegacy) {
-            const { sucursal: _omitSuc, ...legacyRow } = explicitRow;
+            const legacyRow = prepareLegacyDegustacionRow(explicitRow, authoritativeSucursal);
+            if (authoritativeSucursal === 'CENTRO') {
+              record.ruta = String((legacyRow as any).ruta || record.ruta);
+            }
             const retryRes = await executeSupabaseWriteWithRetry(() =>
               scopedClient.from('degustaciones').upsert(legacyRow, { onConflict: 'id' })
             );
@@ -2683,12 +2710,14 @@ async function startServer() {
             const errCode = String(supaErr.code || '');
             const isMissingSucColOnLegacy =
               !tradeSupabaseCfg.strictSucursalColumn &&
-              authoritativeSucursal === 'OCCIDENTE' &&
               (errCode === 'PGRST204' || errCode === '42703' || /Could not find the 'sucursal' column/i.test(errMsg));
 
             if (isMissingSucColOnLegacy) {
               degustacionesTableHasSucursalColumn = false;
-              const { sucursal: _omitSuc, ...legacyRow } = explicitRow;
+              const legacyRow = prepareLegacyDegustacionRow(explicitRow, authoritativeSucursal);
+              if (authoritativeSucursal === 'CENTRO') {
+                record.ruta = String((legacyRow as any).ruta || record.ruta);
+              }
               const retryRes = await executeSupabaseWriteWithRetry(() =>
                 scopedClient.from('degustaciones').upsert(legacyRow, { onConflict: 'id' })
               );
@@ -2712,7 +2741,7 @@ async function startServer() {
               secErr.httpStatus = errCode === '42501' || /row-level security|CROSS_BRANCH|MISMATCH/i.test(errMsg) ? 403 : 400;
               secErr.code = /CROSS_BRANCH/i.test(errMsg) ? 'CROSS_BRANCH_STORE_FORBIDDEN' : 'SUPABASE_RLS_REJECTED';
               throw secErr;
-            } else if (authoritativeSucursal === 'CENTRO' && /sucursal|PGRST204|42703/i.test(errMsg)) {
+            } else if (tradeSupabaseCfg.strictSucursalColumn && /sucursal|PGRST204|42703/i.test(errMsg)) {
               const schemaErr: any = new Error(
                 'La instancia de Supabase conectada aún no posee la columna obligatoria sucursal. Configura TRADE_SUPABASE_URL o ejecuta scripts/sql/05_multisede_sucursal_rls.sql.'
               );
@@ -2856,7 +2885,7 @@ async function startServer() {
               .eq('id', cleanId)
               .maybeSingle();
             if (supaRow) {
-              existingRecord = normalizeDegustacionRecord(supaRow, normalizeSucursal(supaRow.sucursal) || 'OCCIDENTE');
+              existingRecord = normalizeDegustacionRecord(supaRow, resolvePersistedDegustacionSucursal(supaRow, 'OCCIDENTE'));
             }
           } catch (_) {}
         }
@@ -2869,7 +2898,7 @@ async function startServer() {
           });
         }
 
-        const targetSucursal: Sucursal = normalizeSucursal(existingRecord.sucursal) || 'OCCIDENTE';
+        const targetSucursal: Sucursal = resolvePersistedDegustacionSucursal(existingRecord, 'OCCIDENTE');
         const mergedRecord = normalizeDegustacionRecord(
           {
             ...existingRecord,
@@ -2884,7 +2913,13 @@ async function startServer() {
           const supaUpdate: any = { updated_at: new Date().toISOString() };
           if (sanitizedUpdates.estado !== undefined) supaUpdate.estado = sanitizedUpdates.estado;
           if (sanitizedUpdates.promotoraAsignada !== undefined) supaUpdate.promotora_asignada = sanitizedUpdates.promotoraAsignada;
-          if (sanitizedUpdates.notasTradeMarketing !== undefined) supaUpdate.notas_trade_marketing = sanitizedUpdates.notasTradeMarketing;
+          if (sanitizedUpdates.notasTradeMarketing !== undefined) {
+            const cleanNotes = stripLegacySucursalTags(sanitizedUpdates.notasTradeMarketing);
+            supaUpdate.notas_trade_marketing =
+              targetSucursal === 'CENTRO' && !tradeSupabaseCfg.strictSucursalColumn && degustacionesTableHasSucursalColumn === false
+                ? (cleanNotes ? `${LEGACY_CENTRO_NOTE_TAG} ${cleanNotes}` : LEGACY_CENTRO_NOTE_TAG)
+                : cleanNotes;
+          }
           if (sanitizedUpdates.resultado !== undefined) supaUpdate.resultado = sanitizedUpdates.resultado;
 
           const { error: supaErr } = await executeSupabaseWriteWithRetry(() =>
@@ -2945,13 +2980,13 @@ async function startServer() {
           try {
             const { data: supaRow } = await scopedClient.from('degustaciones').select('*').eq('id', id).maybeSingle();
             if (supaRow) {
-              existingRecord = normalizeDegustacionRecord(supaRow, normalizeSucursal(supaRow.sucursal) || 'OCCIDENTE');
+              existingRecord = normalizeDegustacionRecord(supaRow, resolvePersistedDegustacionSucursal(supaRow, 'OCCIDENTE'));
             }
           } catch (_) {}
         }
 
         if (existingRecord) {
-          const existingSuc = normalizeSucursal(existingRecord.sucursal) || 'OCCIDENTE';
+          const existingSuc = resolvePersistedDegustacionSucursal(existingRecord, 'OCCIDENTE');
           if (scope.role !== 'ADMIN' && existingSuc !== scope.sucursal) {
             return res.status(403).json({
               success: false,
@@ -2962,7 +2997,7 @@ async function startServer() {
         }
 
         const targetSucursal: Sucursal =
-          (existingRecord && normalizeSucursal(existingRecord.sucursal)) || scope.sucursal;
+          (existingRecord && resolvePersistedDegustacionSucursal(existingRecord, scope.sucursal)) || scope.sucursal;
 
         const mergedRecord = normalizeDegustacionRecord(
           {
@@ -2979,7 +3014,7 @@ async function startServer() {
           if (updates.clienteNombre !== undefined) supaUpdate.cliente_nombre = updates.clienteNombre;
           if (updates.vendedorNombre !== undefined) supaUpdate.vendedor_nombre = updates.vendedorNombre;
           if (updates.estado !== undefined) supaUpdate.estado = updates.estado;
-          if (updates.notasTradeMarketing !== undefined) supaUpdate.notas_trade_marketing = updates.notasTradeMarketing;
+          if (updates.notasTradeMarketing !== undefined) supaUpdate.notas_trade_marketing = stripLegacySucursalTags(updates.notasTradeMarketing);
           if (updates.promotoraAsignada !== undefined) supaUpdate.promotora_asignada = updates.promotoraAsignada;
           if (updates.resultado !== undefined) supaUpdate.resultado = updates.resultado;
           if (updates.kilosEstimados !== undefined) supaUpdate.kilos_estimados = Number(updates.kilosEstimados) || 0;
@@ -2991,10 +3026,14 @@ async function startServer() {
           if (
             supaErr &&
             !tradeSupabaseCfg.strictSucursalColumn &&
-            targetSucursal === 'OCCIDENTE' &&
             /sucursal|PGRST204|42703/i.test(String(supaErr.message || supaErr.code || ''))
           ) {
+            degustacionesTableHasSucursalColumn = false;
             delete supaUpdate.sucursal;
+            if (targetSucursal === 'CENTRO' && supaUpdate.notas_trade_marketing !== undefined) {
+              const cleanNotes = stripLegacySucursalTags(supaUpdate.notas_trade_marketing);
+              supaUpdate.notas_trade_marketing = cleanNotes ? `${LEGACY_CENTRO_NOTE_TAG} ${cleanNotes}` : LEGACY_CENTRO_NOTE_TAG;
+            }
             await scopedClient.from('degustaciones').update(supaUpdate).eq('id', id);
           } else if (supaErr) {
             console.warn("[SUPABASE] Error actualizando degustación:", supaErr.message);
@@ -3032,14 +3071,25 @@ async function startServer() {
         sucursal: scope.sucursal
       });
 
-      const memExisting = degustacionesMemoryStore.get(cleanId) || degustacionesMemoryStore.get(id);
-      if (memExisting && scope.role !== 'ADMIN') {
-        const memSuc = normalizeSucursal(memExisting.sucursal) || 'OCCIDENTE';
-        if (memSuc !== scope.sucursal) {
+      let existingForDelete: any = degustacionesMemoryStore.get(cleanId) || degustacionesMemoryStore.get(id) || null;
+      if (!existingForDelete && scopedClient && scope.role !== 'ADMIN') {
+        try {
+          const { data: supaRow } = await scopedClient
+            .from('degustaciones')
+            .select('*')
+            .eq('id', cleanId)
+            .maybeSingle();
+          if (supaRow) existingForDelete = supaRow;
+        } catch (_) {}
+      }
+
+      if (existingForDelete && scope.role !== 'ADMIN') {
+        const existingSuc = resolvePersistedDegustacionSucursal(existingForDelete, 'OCCIDENTE');
+        if (existingSuc !== scope.sucursal) {
           return res.status(403).json({
             success: false,
             code: 'CROSS_BRANCH_ACCESS_DENIED',
-            error: `No puedes eliminar registros pertenecientes a la sucursal ${memSuc}.`
+            error: `No puedes eliminar registros pertenecientes a la sucursal ${existingSuc}.`
           });
         }
       }
@@ -3055,9 +3105,9 @@ async function startServer() {
         if (
           supaErr &&
           !tradeSupabaseCfg.strictSucursalColumn &&
-          scope.sucursal === 'OCCIDENTE' &&
           /sucursal|PGRST204|42703/i.test(String(supaErr.message || supaErr.code || ''))
         ) {
+          degustacionesTableHasSucursalColumn = false;
           const retryDel = await scopedClient.from('degustaciones').delete().eq('id', cleanId);
           if (!retryDel.error) supabaseDeleted = true;
         } else if (supaErr) {
@@ -5226,8 +5276,25 @@ async function startServer() {
     return { comprobante_url: '', uploadedMime };
   }
 
+  function resolveCobroRecordSucursal(item: any): Sucursal {
+    const explicit = normalizeSucursal(item?.sucursal);
+    if (explicit) return explicit;
+    const vendorName = String(item?.vendedor || '').trim();
+    if (vendorName) {
+      const sup = getSupervisorProfile(vendorName);
+      if (sup?.sucursal) return sup.sucursal;
+      const prof = getVendorProfile(vendorName);
+      if (prof?.sucursal) return prof.sucursal;
+    }
+    return 'OCCIDENTE';
+  }
+
   app.post("/api/cobros/sync", authenticateToken, async (req: any, res: any) => {
     try {
+      const scope = resolveRequestSucursalScope(req);
+      if (!scope.ok) {
+        return res.status(scope.status).json({ success: false, code: scope.code, error: scope.error });
+      }
       const {
         id,
         vendedor,
@@ -5274,6 +5341,7 @@ async function startServer() {
       const syncedAt = new Date().toISOString();
       const cobroMetadata = {
         id: cobroId,
+        sucursal: scope.sucursal,
         vendedor: String(vendedor || req.user?.username || 'ADMIN'),
         vendedorEmail: vendedorEmail || null,
         ruta: String(ruta || 'Ruta 1'),
@@ -5391,6 +5459,10 @@ async function startServer() {
 
   app.get("/api/cobros", authenticateToken, async (req: any, res: any) => {
     try {
+      const scope = resolveRequestSucursalScope(req);
+      if (!scope.ok) {
+        return res.status(scope.status).json({ success: false, code: scope.code, error: scope.error });
+      }
       const userRole = String(req.user?.role || 'VENDEDOR').toUpperCase();
       const requestedVendor = String(req.query.vendedor || '').trim();
       const vendedorFilter =
@@ -5469,8 +5541,10 @@ async function startServer() {
         }
       }
 
-      // 3. Filtrar por vendedor y por fecha solicitada
-      let list = Array.from(byId.values());
+      // 3. Filtrar estrictamente por sucursal activa (cero cruce CENTRO <-> OCCIDENTE), vendedor y fecha
+      let list = Array.from(byId.values()).filter(
+        (item: any) => resolveCobroRecordSucursal(item) === scope.sucursal
+      );
 
       if (vendedorFilter) {
         list = list.filter((item: any) => doesCobroVendorMatch(String(item.vendedor || ''), vendedorFilter));
@@ -5533,6 +5607,10 @@ async function startServer() {
   // ============================================================================
   app.post("/api/cobros/relaciones", authenticateToken, async (req: any, res: any) => {
     try {
+      const scope = resolveRequestSucursalScope(req);
+      if (!scope.ok) {
+        return res.status(scope.status).json({ success: false, code: scope.code, error: scope.error });
+      }
       const body = req.body || {};
       const rawPagos: any[] = Array.isArray(body.pagos) ? body.pagos : [];
       if (rawPagos.length === 0) {
@@ -5609,6 +5687,7 @@ async function startServer() {
 
       const relacionRecord = {
         id: relId,
+        sucursal: scope.sucursal,
         fecha: fechaRel,
         vendedor: vendedorNombre,
         ruta: rutaRel,
@@ -5652,6 +5731,10 @@ async function startServer() {
 
   app.get("/api/cobros/relaciones", authenticateToken, async (req: any, res: any) => {
     try {
+      const scope = resolveRequestSucursalScope(req);
+      if (!scope.ok) {
+        return res.status(scope.status).json({ success: false, code: scope.code, error: scope.error });
+      }
       const userRole = String(req.user?.role || 'VENDEDOR').toUpperCase();
       const requestedVendor = String(req.query.vendedor || '').trim();
       const effectiveVendorFilter =
@@ -5662,10 +5745,11 @@ async function startServer() {
 
       const byRelId = new Map<string, any>();
 
-      // 1. Cargar relaciones en memoria / disco
+      // 1. Cargar relaciones en memoria / disco (estrictamente aisladas por sucursal)
       for (const [rid, rel] of relacionesMemoryStore.entries()) {
         if (!rel || !rid) continue;
         if (rid.startsWith('rel-qa-stress-') && req.query.includeQaStress !== 'true') continue;
+        if (resolveCobroRecordSucursal(rel) !== scope.sucursal) continue;
         if (!effectiveVendorFilter || doesCobroVendorMatch(String(rel.vendedor || ''), effectiveVendorFilter)) {
           byRelId.set(rid, rel);
         }
@@ -5700,8 +5784,9 @@ async function startServer() {
                       if (parsedRel && parsedRel.id) {
                         relacionesMemoryStore.set(parsedRel.id, parsedRel);
                         if (
-                          !effectiveVendorFilter ||
-                          doesCobroVendorMatch(String(parsedRel.vendedor || ''), effectiveVendorFilter)
+                          resolveCobroRecordSucursal(parsedRel) === scope.sucursal &&
+                          (!effectiveVendorFilter ||
+                            doesCobroVendorMatch(String(parsedRel.vendedor || ''), effectiveVendorFilter))
                         ) {
                           byRelId.set(parsedRel.id, parsedRel);
                         }
@@ -5740,7 +5825,8 @@ async function startServer() {
           });
 
           for (const folder of matchingRegFolders) {
-            const cachedRecon = reconstructedRelacionesCache.get(folder.name);
+            const reconCacheKey = `${scope.sucursal}::${folder.name}`;
+            const cachedRecon = reconstructedRelacionesCache.get(reconCacheKey);
             if (cachedRecon && cachedRecon.expiresAt > Date.now()) {
               for (const r of cachedRecon.items) {
                 if (!byRelId.has(r.id)) byRelId.set(r.id, r);
@@ -5795,6 +5881,7 @@ async function startServer() {
 
             for (const c of orphanCobros) {
               if (!c || !c.id || coveredPaymentIds.has(String(c.id))) continue;
+              if (resolveCobroRecordSucursal(c) !== scope.sucursal) continue;
               const veDay = toVenezuelaDateIso(c.createdAt || c.syncedAt);
               if (!veDay || veDay >= todayVe) continue;
               const vKey = normalizeCobroVendorKey(c.vendedor || folder.name);
@@ -5821,6 +5908,7 @@ async function startServer() {
                 );
                 const reconstructedRel = {
                   id: syntheticId,
+                  sucursal: scope.sucursal,
                   fecha: lastPaymentTs,
                   vendedor: slice20[0]?.vendedor || folder.name.replace(/_/g, ' '),
                   ruta: slice20[0]?.ruta || 'Ruta Comercial',
@@ -5834,7 +5922,7 @@ async function startServer() {
                 folderReconstructed.push(reconstructedRel);
               }
             }
-            reconstructedRelacionesCache.set(folder.name, {
+            reconstructedRelacionesCache.set(reconCacheKey, {
               items: folderReconstructed,
               expiresAt: Date.now() + RECONSTRUCTED_REL_CACHE_TTL_MS
             });
@@ -5844,12 +5932,15 @@ async function startServer() {
         }
       }
 
-      const relacionesList = Array.from(byRelId.values()).sort((a, b) =>
-        String(b.fecha || '').localeCompare(String(a.fecha || ''))
-      );
+      const relacionesList = Array.from(byRelId.values())
+        .filter((rel) => resolveCobroRecordSucursal(rel) === scope.sucursal)
+        .sort((a, b) =>
+          String(b.fecha || '').localeCompare(String(a.fecha || ''))
+        );
 
       return res.json({
         success: true,
+        sucursal: scope.sucursal,
         total: relacionesList.length,
         relaciones: relacionesList
       });
@@ -6906,7 +6997,8 @@ async function startServer() {
                 username: u.username.toUpperCase().trim(),
                 passwordHash: u.password_hash,
                 role: effectiveRole,
-                vendorId: String(u.vendor_id || '')
+                vendorId: String(u.vendor_id || ''),
+                ...(u.sucursal ? { sucursal: u.sucursal } : {})
               });
             }
             if (!supabase) return;
@@ -6917,9 +7009,14 @@ async function startServer() {
               vendor_id: u.vendor_id,
               nombre_completo: u.nombre_completo,
               activo: true,
+              ...(u.sucursal ? { sucursal: u.sucursal } : {}),
               updated_at: new Date().toISOString()
             }));
-            await supabase.from('usuarios').upsert(upserts, { onConflict: 'username' });
+            const { error: usrUpsertErr } = await supabase.from('usuarios').upsert(upserts, { onConflict: 'username' });
+            if (usrUpsertErr && /sucursal|schema cache|42703|PGRST204/i.test(String(usrUpsertErr.message || usrUpsertErr.code || ''))) {
+              const legacyUpserts = upserts.map(({ sucursal: _omitSuc, ...rest }: any) => rest);
+              await supabase.from('usuarios').upsert(legacyUpserts, { onConflict: 'username' });
+            }
           })
           .catch(() => {
             lastUsuariosSheetDigest = '';
@@ -8626,6 +8723,10 @@ async function startServer() {
 
   app.get("/api/data/volumen", authenticateToken, async (req: any, res: any) => {
     try {
+      const scope = resolveRequestSucursalScope(req);
+      if (!scope.ok) {
+        return res.status(scope.status).json({ success: false, code: scope.code, error: scope.error });
+      }
       const user = req.user;
       const force = req.query.force === 'true';
       const { vendorFilter, allowedAliases } = resolveDataFilter(user, req.query.vendedor);
@@ -8633,7 +8734,10 @@ async function startServer() {
       const isPrivilegedUser = user?.role === 'ADMIN' || Boolean(getSupervisorProfile(user?.username));
 
       const filterByVendor = (list: any[]) => {
-        const nonSupervisorList = list.filter(
+        const branchScoped = list.filter(
+          (d) => (normalizeSucursal((d as any).sucursal) || 'OCCIDENTE') === scope.sucursal
+        );
+        const nonSupervisorList = branchScoped.filter(
           (d) => !SUPERVISOR_SUMMARY_COLUMNS.has(normalizeVendorKey(d.vendedorKey || d.vendedorId))
         );
         if (!vendorFilter || vendorFilter === 'ADMIN' || vendorFilter === 'TODOS') return nonSupervisorList;
@@ -8722,6 +8826,10 @@ async function startServer() {
 
   app.get("/api/data/activacion", authenticateToken, async (req: any, res: any) => {
     try {
+      const scope = resolveRequestSucursalScope(req);
+      if (!scope.ok) {
+        return res.status(scope.status).json({ success: false, code: scope.code, error: scope.error });
+      }
       const user = req.user;
       const force = req.query.force === 'true';
       const { vendorFilter, allowedAliases } = resolveDataFilter(user, req.query.vendedor);
@@ -8729,9 +8837,12 @@ async function startServer() {
       const isPrivilegedUser = user?.role === 'ADMIN' || Boolean(getSupervisorProfile(user?.username));
 
       const filterByVendor = (list: any[]) => {
-        if (!vendorFilter || vendorFilter === 'ADMIN' || vendorFilter === 'TODOS') return list;
+        const branchScoped = list.filter(
+          (d) => (normalizeSucursal((d as any).sucursal) || 'OCCIDENTE') === scope.sucursal
+        );
+        if (!vendorFilter || vendorFilter === 'ADMIN' || vendorFilter === 'TODOS') return branchScoped;
         const matchTargets = [vendorFilter, ...allowedAliases].filter(Boolean);
-        return list.filter((d) => {
+        return branchScoped.filter((d) => {
           return (
             matchesVendorAlias(matchTargets, d.vendedorKey) ||
             matchesVendorAlias(matchTargets, d.vendedorId) ||
@@ -8955,9 +9066,34 @@ async function startServer() {
         }
       }
 
-      const filteredVendedores = requestedSucursal
+      let filteredVendedores = requestedSucursal
         ? vendedores.filter((v) => (v.sucursal || normalizeSucursal(v.region) || 'OCCIDENTE') === requestedSucursal)
         : vendedores;
+
+      if (requestedSucursal === 'CENTRO' && filteredVendedores.length === 0) {
+        try {
+          const roCentro = await fetchCentroReadOnlyCatalog(process.env);
+          if (roCentro.accessible && roCentro.vendedores.length > 0) {
+            const mappedCentro = roCentro.vendedores.map((v) => ({
+              vendedor_id: v.id,
+              codigo_erp: v.codigo || v.id,
+              nombre_canonico: v.username,
+              display_name: v.nombre,
+              ruta_oficial: v.ruta || v.username,
+              supervisor: v.supervisor || '',
+              sucursal: 'CENTRO' as Sucursal,
+              region: 'CENTRO',
+              role: v.role,
+              activo: true
+            }));
+            const hydratedAll = hydrateRuntimeSellerCatalog(mappedCentro);
+            hydrateVendorProfilesFromMasterCatalog(mappedCentro);
+            filteredVendedores = hydratedAll.filter(
+              (v) => (v.sucursal || normalizeSucursal(v.region) || 'OCCIDENTE') === 'CENTRO'
+            );
+          }
+        } catch {}
+      }
 
       setNoCacheSyncHeaders(res, 'supabase');
       return res.json({ vendedores: filteredVendedores, sucursal: requestedSucursal, syncedAt });
@@ -9054,6 +9190,10 @@ async function startServer() {
 
   app.get("/api/data/metas-activacion", authenticateToken, async (req: any, res: any) => {
     try {
+      const scope = resolveRequestSucursalScope(req);
+      if (!scope.ok) {
+        return res.status(scope.status).json({ success: false, code: scope.code, error: scope.error });
+      }
       const user = req.user;
       const force = req.query.force === 'true';
       const { vendorFilter, allowedAliases } = resolveDataFilter(user, req.query.vendedor);
@@ -9061,9 +9201,12 @@ async function startServer() {
       const isPrivilegedUser = user?.role === 'ADMIN' || Boolean(getSupervisorProfile(user?.username));
 
       const filterByVendor = (list: any[]) => {
-        if (!vendorFilter || vendorFilter === 'ADMIN' || vendorFilter === 'TODOS') return list;
+        const branchScoped = list.filter(
+          (d) => (normalizeSucursal((d as any).sucursal) || 'OCCIDENTE') === scope.sucursal
+        );
+        if (!vendorFilter || vendorFilter === 'ADMIN' || vendorFilter === 'TODOS') return branchScoped;
         const matchTargets = [vendorFilter, ...allowedAliases].filter(Boolean);
-        return list.filter((d) => {
+        return branchScoped.filter((d) => {
           return (
             matchesVendorAlias(matchTargets, d.vendedorKey) ||
             matchesVendorAlias(matchTargets, d.vendedorId)

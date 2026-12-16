@@ -8,7 +8,8 @@ import {
   Share2, ClipboardPaste, Smartphone, X, Cloud, CloudOff, Eye, ExternalLink, CreditCard,
   ZoomIn, ZoomOut
 } from 'lucide-react';
-import { getAuthHeaders } from '../services/authService';
+import { getAuthHeaders, getStoredSucursal } from '../services/authService';
+import { normalizeSucursal, type Sucursal } from '../utils/sucursalScope';
 import {
   validateReceiptFile,
   saveCobroToLocalDB,
@@ -113,12 +114,17 @@ export class CobrosErrorBoundary extends React.Component<ErrorBoundaryProps, Err
 interface CobrosOCRProps {
   clientes?: any[];
   currentVendedor?: string;
+  activeSucursal?: Sucursal;
 }
 
 export const CobrosOCRInner: React.FC<CobrosOCRProps> = ({ 
   clientes = [], 
-  currentVendedor = 'ADMIN' 
+  currentVendedor = 'ADMIN',
+  activeSucursal
 }) => {
+  const effectiveSucursal: Sucursal =
+    normalizeSucursal(activeSucursal) || getStoredSucursal() || 'OCCIDENTE';
+  const branchAuthHeaders = () => getAuthHeaders({ activeSucursal: effectiveSucursal });
   // Navigation
   const [activeSubTab, setActiveSubTab] = useState<'nuevo' | 'historial'>('nuevo');
 
@@ -241,34 +247,48 @@ export const CobrosOCRInner: React.FC<CobrosOCRProps> = ({
     fileName?: string;
   } | null>(null);
 
-  // Safe localStorage persistence + IndexedDB offline queue hydration
+  const pagosStorageKey = `ocr_pagos_consolidados_${effectiveSucursal}`;
+
+  // Safe localStorage persistence + IndexedDB offline queue hydration (estrictamente particionado por sucursal)
   const [pagosConsolidados, setPagosConsolidados] = useState<any[]>(() => {
     try {
-      const saved = localStorage.getItem('ocr_pagos_consolidados');
+      const saved =
+        localStorage.getItem(pagosStorageKey) ||
+        (effectiveSucursal === 'OCCIDENTE' ? localStorage.getItem('ocr_pagos_consolidados') : null);
       if (!saved) return [];
       const parsed = JSON.parse(saved);
       if (!Array.isArray(parsed)) return [];
-      return parsed.filter(p => p && typeof p === 'object' && p.referencia);
+      return parsed.filter(
+        (p) =>
+          p &&
+          typeof p === 'object' &&
+          p.referencia &&
+          (normalizeSucursal((p as any).sucursal) || 'OCCIDENTE') === effectiveSucursal
+      );
     } catch (e) {
       console.warn("Error leyendo pagos consolidados:", e);
       return [];
     }
   });
 
-  // Hidratar desde IndexedDB al montar (recupera PDFs o imágenes grandes que no caben en localStorage)
+  // Hidratar desde IndexedDB al montar (estrictamente aislado por effectiveSucursal)
   useEffect(() => {
     let active = true;
     getAllCobrosFromLocalDB().then((idbRecords) => {
       if (!active || !idbRecords || idbRecords.length === 0) return;
+      const scopedIdb = idbRecords.filter(
+        (rec) => (normalizeSucursal((rec as any).sucursal) || 'OCCIDENTE') === effectiveSucursal
+      );
+      if (scopedIdb.length === 0) return;
       setPagosConsolidados((prev) => {
         const byId = new Map<string, any>();
         for (const item of prev) {
           if (item && item.id) byId.set(item.id, item);
         }
-        for (const rec of idbRecords) {
+        for (const rec of scopedIdb) {
           if (rec && rec.id) {
             const existing = byId.get(rec.id) || {};
-            byId.set(rec.id, { ...existing, ...rec });
+            byId.set(rec.id, { ...existing, ...rec, sucursal: effectiveSucursal });
           }
         }
         return Array.from(byId.values());
@@ -277,7 +297,7 @@ export const CobrosOCRInner: React.FC<CobrosOCRProps> = ({
     return () => {
       active = false;
     };
-  }, []);
+  }, [effectiveSucursal]);
 
   // Monitorear estado de red (Online / Offline) y sincronizar cola automáticamente al recuperar señal
   useEffect(() => {
@@ -313,7 +333,7 @@ export const CobrosOCRInner: React.FC<CobrosOCRProps> = ({
     setIsSyncingCloud(true);
     let syncedCount = 0;
     for (const item of pendingList) {
-      const res = await syncCobroToCloud(item as CobroRecord, getAuthHeaders());
+      const res = await syncCobroToCloud(item as CobroRecord, branchAuthHeaders());
       if (res.success) {
         syncedCount++;
         setPagosConsolidados((prev) =>
@@ -359,12 +379,12 @@ export const CobrosOCRInner: React.FC<CobrosOCRProps> = ({
         notifyUser('info', `Recuperando carga de cobros en la nube de ${targetVendor}...`, 3500);
       }
 
-      const url = `/api/cobros?vendedor=${encodeURIComponent(targetVendor)}&date=${encodeURIComponent(dateTarget)}&includeImages=true`;
+      const url = `/api/cobros?vendedor=${encodeURIComponent(targetVendor)}&date=${encodeURIComponent(dateTarget)}&sucursal=${encodeURIComponent(effectiveSucursal)}&includeImages=true`;
       const res = await fetch(url, {
         method: 'GET',
         headers: {
           Accept: 'application/json',
-          ...getAuthHeaders(),
+          ...branchAuthHeaders(),
         },
       });
       if (!res.ok) {
@@ -382,6 +402,7 @@ export const CobrosOCRInner: React.FC<CobrosOCRProps> = ({
 
       const normalizedRecords: CobroRecord[] = cloudCobros.map((c: any) => ({
         id: String(c.id || `pago-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`),
+        sucursal: normalizeSucursal(c.sucursal) || effectiveSucursal,
         vendedor: String(c.vendedor || targetVendor),
         vendedorEmail: c.vendedorEmail || undefined,
         ruta: String(c.ruta || ruta || 'Ruta 1'),
@@ -456,8 +477,8 @@ export const CobrosOCRInner: React.FC<CobrosOCRProps> = ({
       .replace(/[\u0300-\u036f]/g, '')
       .toUpperCase()
       .replace(/[^A-Z0-9]/g, '_');
-    return `ocr_historial_relaciones_${cleanV}`;
-  }, [currentVendedor]);
+    return `ocr_historial_relaciones_${effectiveSucursal}_${cleanV}`;
+  }, [currentVendedor, effectiveSucursal]);
 
   const mergeRelacionesUnicas = (lists: any[][]): RelacionCobrosRecord[] => {
     const byId = new Map<string, RelacionCobrosRecord>();
@@ -500,7 +521,10 @@ export const CobrosOCRInner: React.FC<CobrosOCRProps> = ({
 
   const readLocalHistorialSnapshot = (storageKey: string, vendorName: string): any[] => {
     const out: any[] = [];
-    for (const k of [storageKey, 'ocr_historial_relaciones']) {
+    const candidateKeys = effectiveSucursal === 'OCCIDENTE'
+      ? [storageKey, 'ocr_historial_relaciones']
+      : [storageKey];
+    for (const k of candidateKeys) {
       try {
         const raw = localStorage.getItem(k);
         if (!raw) continue;
@@ -508,12 +532,14 @@ export const CobrosOCRInner: React.FC<CobrosOCRProps> = ({
         if (!Array.isArray(parsed)) continue;
         for (const r of parsed) {
           if (!r || typeof r !== 'object') continue;
+          const relSuc = normalizeSucursal((r as any).sucursal) || 'OCCIDENTE';
+          if (relSuc !== effectiveSucursal) continue;
           if (k === 'ocr_historial_relaciones' && vendorName && vendorName !== 'ADMIN' && r.vendedor) {
             const rk = String(r.vendedor).normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]/g, '');
             const vk = String(vendorName).normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]/g, '');
             if (rk && vk && !rk.includes(vk) && !vk.includes(rk)) continue;
           }
-          out.push({ ...r, pagos: Array.isArray(r.pagos) ? r.pagos : [] });
+          out.push({ ...r, sucursal: relSuc, pagos: Array.isArray(r.pagos) ? r.pagos : [] });
         }
       } catch {}
     }
@@ -524,12 +550,15 @@ export const CobrosOCRInner: React.FC<CobrosOCRProps> = ({
     mergeRelacionesUnicas([readLocalHistorialSnapshot(vendorHistoryStorageKey, currentVendedor)])
   );
 
-  // Hidratación permanente en 3 capas (localStorage + IndexedDB + Nube Supabase Storage) sin sobrescribir jamás con arreglos vacíos
+  // Hidratación permanente en 3 capas (localStorage + IndexedDB + Nube Supabase Storage) aislada estrictamente por sucursal
   useEffect(() => {
     let active = true;
     const hydrateHistorial = async () => {
       const localSnap = readLocalHistorialSnapshot(vendorHistoryStorageKey, currentVendedor);
-      const idbRels = await getAllRelacionesFromLocalDB(currentVendedor);
+      const idbRelsAll = await getAllRelacionesFromLocalDB(currentVendedor);
+      const idbRels = idbRelsAll.filter(
+        (r) => (normalizeSucursal((r as any).sucursal) || 'OCCIDENTE') === effectiveSucursal
+      );
       if (active && (localSnap.length > 0 || idbRels.length > 0)) {
         setHistorialRelaciones((prev) => mergeRelacionesUnicas([prev, localSnap, idbRels]));
       }
@@ -537,12 +566,12 @@ export const CobrosOCRInner: React.FC<CobrosOCRProps> = ({
       // Sincronizar en segundo plano cualquier relación pendiente guardada en modo Offline
       const pendingRels = idbRels.filter((r) => r.syncStatus === 'pending' || r.syncStatus === 'error');
       for (const pend of pendingRels) {
-        await syncRelacionToCloud(pend, getAuthHeaders());
+        await syncRelacionToCloud(pend, branchAuthHeaders());
       }
 
       const cloudRels = await fetchRelacionesFromCloud(
         currentVendedor === 'ADMIN' ? undefined : currentVendedor,
-        getAuthHeaders()
+        branchAuthHeaders()
       );
       if (!active) return;
       if (cloudRels.length > 0) {
@@ -557,35 +586,41 @@ export const CobrosOCRInner: React.FC<CobrosOCRProps> = ({
     return () => {
       active = false;
     };
-  }, [currentVendedor, vendorHistoryStorageKey]);
+  }, [currentVendedor, vendorHistoryStorageKey, effectiveSucursal]);
 
-  // Guardar relación activa en localStorage de forma segura (sin exceder cuota de 5MB)
+  // Guardar relación activa en localStorage de forma segura (particionada por sucursal)
   useEffect(() => {
     try {
       const safeForLocalStorage = pagosConsolidados.map(p => ({
         ...p,
+        sucursal: effectiveSucursal,
         image: p.comprobante_url ? undefined : (p.image && p.image.length > 35000 ? undefined : p.image),
         fileDataUrl: undefined
       }));
-      localStorage.setItem('ocr_pagos_consolidados', JSON.stringify(safeForLocalStorage));
+      localStorage.setItem(pagosStorageKey, JSON.stringify(safeForLocalStorage));
+      if (effectiveSucursal === 'OCCIDENTE') {
+        localStorage.setItem('ocr_pagos_consolidados', JSON.stringify(safeForLocalStorage));
+      }
     } catch (e) {
       try {
         const lightweight = pagosConsolidados.map(p => ({
           ...p,
+          sucursal: effectiveSucursal,
           image: undefined,
           fileDataUrl: undefined
         }));
-        localStorage.setItem('ocr_pagos_consolidados', JSON.stringify(lightweight));
+        localStorage.setItem(pagosStorageKey, JSON.stringify(lightweight));
       } catch {}
     }
-  }, [pagosConsolidados]);
+  }, [pagosConsolidados, pagosStorageKey, effectiveSucursal]);
 
-  // Guardar índice ligero del Historial en localStorage (las imágenes completas viven seguras en IndexedDB + Supabase Storage)
+  // Guardar índice ligero del Historial en localStorage (aislado por sucursal)
   useEffect(() => {
     if (historialRelaciones.length === 0) return;
     try {
       const lightweight = historialRelaciones.slice(0, 150).map(rel => ({
         ...rel,
+        sucursal: effectiveSucursal,
         pagos: (rel.pagos || []).map((p: any) => ({
           ...p,
           image: undefined,
@@ -594,11 +629,13 @@ export const CobrosOCRInner: React.FC<CobrosOCRProps> = ({
       }));
       const serialized = JSON.stringify(lightweight);
       localStorage.setItem(vendorHistoryStorageKey, serialized);
-      localStorage.setItem('ocr_historial_relaciones', serialized);
+      if (effectiveSucursal === 'OCCIDENTE') {
+        localStorage.setItem('ocr_historial_relaciones', serialized);
+      }
     } catch (err) {
       console.warn("Aviso guardando índice ligero de historial en localStorage (respaldo activo en IndexedDB/Nube):", err);
     }
-  }, [historialRelaciones, vendorHistoryStorageKey]);
+  }, [historialRelaciones, vendorHistoryStorageKey, effectiveSucursal]);
 
   // Consulta y aplica la Tasa Oficial (BCV) histórica exacta para la fecha del comprobante
   const aplicarTasaBcvPorFecha = async (fechaInput: string): Promise<number> => {
@@ -1539,6 +1576,7 @@ export const CobrosOCRInner: React.FC<CobrosOCRProps> = ({
         vendedorEmail: vendedorEmail,
         ruta: ruta || 'Ruta 1',
         metodo_pago: metodoPago || 'Pago Móvil',
+        sucursal: effectiveSucursal,
         banco: banco.trim() || 'No especificado',
         monto: montoNumerico,
         referencia: cleanRef,
@@ -1583,7 +1621,7 @@ export const CobrosOCRInner: React.FC<CobrosOCRProps> = ({
       setShowSuggestions(false);
 
       // 2. Subir comprobante a Supabase Storage y vincular comprobante_url en segundo plano
-      const syncResult = await syncCobroToCloud(nuevoPago, getAuthHeaders());
+      const syncResult = await syncCobroToCloud(nuevoPago, branchAuthHeaders());
       if (syncResult.success) {
         setPagosConsolidados(prev =>
           prev.map(p =>
@@ -1638,7 +1676,7 @@ export const CobrosOCRInner: React.FC<CobrosOCRProps> = ({
       const dateStr = new Date().toISOString().split('T')[0];
 
       for (let bIdx = 0; bIdx < batches.length; bIdx++) {
-        const hydratedBatch = await hydrateRelacionImagesFromCloud(batches[bIdx] as CobroRecord[], getAuthHeaders());
+        const hydratedBatch = await hydrateRelacionImagesFromCloud(batches[bIdx] as CobroRecord[], branchAuthHeaders());
         const built = buildRelacionCobrosPdfDocument({
           vendedor: currentVendedor,
           ruta,
@@ -1666,7 +1704,7 @@ export const CobrosOCRInner: React.FC<CobrosOCRProps> = ({
     setAlertMsg({ type: 'info', text: 'Generando PDF completo de la relación archivada con sus soportes...' });
     try {
       const rawPagos: CobroRecord[] = Array.isArray(rel.pagos) ? rel.pagos : [];
-      const hydratedPagos = await hydrateRelacionImagesFromCloud(rawPagos, getAuthHeaders());
+      const hydratedPagos = await hydrateRelacionImagesFromCloud(rawPagos, branchAuthHeaders());
       const batches = chunkPagosIntoRelaciones20(hydratedPagos, MAX_LINEAS_RELACION);
       const relDateObj = rel.fecha ? new Date(rel.fecha) : new Date();
       const dateStr = (!isNaN(relDateObj.getTime()) ? relDateObj : new Date()).toISOString().split('T')[0];
@@ -1701,7 +1739,7 @@ export const CobrosOCRInner: React.FC<CobrosOCRProps> = ({
     setIsProcessing(true);
     setProcessingLabel('Respaldando relación en el Historial y Nube...');
     try {
-      const authHeaders = getAuthHeaders();
+      const authHeaders = branchAuthHeaders();
 
       // 1. Asegurar que cualquier cobro pendiente suba primero su soporte a Supabase Storage para fijar comprobante_url
       const syncedDraftList: CobroRecord[] = [];
@@ -1731,6 +1769,7 @@ export const CobrosOCRInner: React.FC<CobrosOCRProps> = ({
         const totalMonto = sumMoneyCents(slice.map((curr) => curr.monto));
         const relObj: RelacionCobrosRecord = {
           id: `rel-${baseTs}${chunks20.length > 1 ? `-p${idx + 1}` : ''}-${Math.random().toString(36).slice(2, 6)}`,
+          sucursal: effectiveSucursal,
           fecha: new Date(baseTs + idx).toISOString(),
           vendedor: currentVendedor,
           ruta: ruta || 'Ruta Comercial',
@@ -1832,6 +1871,17 @@ export const CobrosOCRInner: React.FC<CobrosOCRProps> = ({
           >
             {isOnline ? <Cloud className="w-3.5 h-3.5" /> : <CloudOff className="w-3.5 h-3.5" />}
             <span>{isOnline ? 'Nube Activa' : 'Modo Offline'}</span>
+          </div>
+
+          <div
+            className={`hidden sm:flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[11px] font-mono font-bold uppercase border ${
+              effectiveSucursal === 'CENTRO'
+                ? 'bg-sky-950/50 border-sky-700/70 text-sky-300'
+                : 'bg-emerald-950/50 border-emerald-700/70 text-emerald-300'
+            }`}
+          >
+            <Building2 className="w-3.5 h-3.5" />
+            <span>{effectiveSucursal === 'CENTRO' ? 'Centro (Valencia)' : 'Occidente (Zulia)'}</span>
           </div>
 
           <div className="hidden sm:flex items-center gap-2 px-3 py-1.5 bg-neutral-900 border border-neutral-800 rounded-lg text-xs font-mono">
