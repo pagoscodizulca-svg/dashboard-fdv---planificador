@@ -2,6 +2,7 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { VENDOR_PROFILES, VendorProfile } from '../../src/utils/vendorRoutes';
+import { tagRouteWithSucursal } from '../../src/utils/sucursalScope';
 
 export interface StressRequestSample {
   id: string;
@@ -382,10 +383,12 @@ export async function runDegustacionSyncStressSuite(options: {
           continue;
         }
         const rec = recMatches[0];
+        const expectedTaggedZone = tagRouteWithSucursal(expected.ruta, expected.sucursal);
         const recFieldsOk =
           String(rec.client || '') === expected.clienteNombre &&
           String(rec.vendedor || '') === expected.vendedorNombre &&
-          String(rec.zone || '') === expected.ruta &&
+          (String(rec.zone || '') === expected.ruta || String(rec.zone || '') === expectedTaggedZone) &&
+          String(rec.sucursal || expected.sucursal) === expected.sucursal &&
           String(rec.product || '') === expected.productos.join(', ') &&
           Number(rec.target) === Number(expected.personasEstimadas) &&
           String(rec.comments || '').includes(tag);

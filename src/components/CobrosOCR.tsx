@@ -1,5 +1,4 @@
 import React, { useState, useEffect, useMemo, useRef, Component, ErrorInfo } from 'react';
-import { supabase, hasValidSupabaseConfig } from '../lib/supabase';
 import heic2any from 'heic2any';
 import { 
   Camera, UploadCloud, CheckCircle, AlertTriangle, Search, 

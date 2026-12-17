@@ -49,7 +49,7 @@ export function createTradeSupabaseClients(env: NodeJS.ProcessEnv = process.env)
 
   const anonKey = String(
     env.TRADE_SUPABASE_ANON_KEY ||
-    (!dedicatedUrl ? env.VITE_SUPABASE_ANON_KEY : '') ||
+    (!dedicatedUrl ? env.SUPABASE_ANON_KEY : '') ||
     serviceKey
   ).trim();
 

@@ -1,5 +1,5 @@
 import React, { useEffect, useState, useMemo } from 'react';
-import { supabase, hasValidSupabaseConfig } from '../lib/supabase';
+import { getAuthHeaders } from '../services/authService';
 import { Clock, User, Copy, CheckCircle2, Search, RefreshCw, ShieldCheck, Activity, Users, Calendar, Filter } from 'lucide-react';
 import { getMesLaboralInfo } from '../utils/calendar';
 
@@ -41,31 +41,27 @@ export function TrazabilidadTab() {
 
   const fetchLogs = async () => {
     setLoading(true);
-    if (!hasValidSupabaseConfig) {
-      setError('Supabase no está configurado.');
-      setLoading(false);
-      return;
-    }
-
     try {
-      const { data, error: sbError } = await supabase
-        .from('trazabilidad_login')
-        .select('*')
-        .order('fecha_ingreso', { ascending: false })
-        .limit(150);
-
-      if (sbError) {
-        if (sbError.code === 'PGRST205') {
-          setError('MISSING_TABLE');
-        } else {
-          setError(sbError.message);
-        }
+      const res = await fetch('/api/trazabilidad-login', {
+        method: 'GET',
+        cache: 'no-store',
+        headers: {
+          Accept: 'application/json',
+          ...getAuthHeaders(),
+        },
+      });
+      const payload = await res.json().catch(() => null);
+      if (payload?.code === 'MISSING_TABLE') {
+        setError('MISSING_TABLE');
+        setLogs([]);
+      } else if (!res.ok || !payload?.success) {
+        setError(payload?.error || `Error consultando trazabilidad (${res.status})`);
       } else {
-        setLogs(data || []);
+        setLogs(Array.isArray(payload.data) ? payload.data : []);
         setError(null);
       }
     } catch (err: any) {
-      setError(err.message || 'Error desconocido');
+      setError(err?.message || 'Error de conexión consultando trazabilidad');
     } finally {
       setLoading(false);
     }

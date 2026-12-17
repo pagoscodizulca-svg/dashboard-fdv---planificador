@@ -336,14 +336,14 @@ export async function syncToGoogleSheets(degustacion: Degustacion): Promise<bool
   }
 }
 
-export const GERENCIA_TRADE_API_URL =
-  (import.meta as any).env?.VITE_TRADE_MARKETING_API_URL ||
-  (import.meta as any).env?.VITE_GERENCIA_TRADE_API_URL ||
-  '';
-export const GERENCIA_UTERIO_SURVEYS_URL = (import.meta as any).env?.VITE_GERENCIA_UTERIO_SURVEYS_URL || '';
-export const GERENCIA_UTERIO_ANON_KEY = (import.meta as any).env?.VITE_GERENCIA_UTERIO_ANON_KEY || '';
-export const GERENCIA_SUPABASE_SURVEYS_URL = (import.meta as any).env?.VITE_GERENCIA_SUPABASE_SURVEYS_URL || '';
-export const GERENCIA_SUPABASE_ANON_KEY = (import.meta as any).env?.VITE_SUPABASE_ANON_KEY || '';
+// Seguridad Zero-Leak: las credenciales y escrituras a Supabase/Trade Marketing viven
+// exclusivamente en el backend Express (`/api/degustaciones` y `/api/degustaciones/sync-gerencia`).
+// El navegador jamás lee ni embebe `VITE_SUPABASE_ANON_KEY` ni llaves de servicio.
+export const GERENCIA_TRADE_API_URL = '';
+export const GERENCIA_UTERIO_SURVEYS_URL = '';
+export const GERENCIA_UTERIO_ANON_KEY = '';
+export const GERENCIA_SUPABASE_SURVEYS_URL = '';
+export const GERENCIA_SUPABASE_ANON_KEY = '';
 
 export function buildTradeMarketingItem(degustacion: Degustacion) {
   const cleanId = String(degustacion.id || '').replace(/^DEG-/, '');

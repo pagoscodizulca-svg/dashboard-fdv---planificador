@@ -621,6 +621,18 @@ async function startServer() {
   // ==============================================================
   // ENDPOINT DE AUTENTICACIÓN SEGURA (BCRYPT EXCLUSIVO - CERO TEXTO PLANO)
   // ==============================================================
+  const recordLoginTrazabilidadServer = (usuario: string, rol: string): void => {
+    if (!supabase || !usuario) return;
+    supabase
+      .from('trazabilidad_login')
+      .insert([{ usuario: String(usuario).toUpperCase().trim(), rol: String(rol || 'VENDEDOR').toUpperCase().trim() }])
+      .then(({ error }) => {
+        if (error && error.code !== 'PGRST205') {
+          console.warn('[TRAZABILIDAD] No se pudo registrar ingreso en servidor:', error.message);
+        }
+      }, () => {});
+  };
+
   app.post("/api/auth/login", async (req, res) => {
     try {
       const { username, password } = req.body;
@@ -717,6 +729,7 @@ async function startServer() {
             JWT_SECRET,
             { expiresIn: '7d' }
           );
+          recordLoginTrazabilidadServer(tu.username, tu.role);
           return res.json({
             success: true,
             token,
@@ -800,6 +813,7 @@ async function startServer() {
                 { expiresIn: '7d' }
               );
 
+              recordLoginTrazabilidadServer(canonicalUser, resolvedRole);
               return res.json({
                 success: true,
                 token,
@@ -856,6 +870,7 @@ async function startServer() {
         { expiresIn: '7d' }
       );
 
+      recordLoginTrazabilidadServer(matchedCanonicalKey, creds.role);
       return res.json({
         success: true,
         token,
@@ -869,6 +884,44 @@ async function startServer() {
       });
     } catch {
       return res.status(500).json({ success: false, error: 'Error interno en autenticación' });
+    }
+  });
+
+  // Consulta autenticada de trazabilidad de ingresos (100% server-side, cero credenciales Supabase en frontend)
+  app.get("/api/trazabilidad-login", authenticateToken, async (req: any, res: any) => {
+    const roleUpper = String(req.user?.role || '').toUpperCase().trim();
+    if (roleUpper !== 'ADMIN' && roleUpper !== 'SUPERVISOR' && roleUpper !== 'COORDINADORA') {
+      return res.status(403).json({
+        success: false,
+        code: 'FORBIDDEN_TRAZABILIDAD',
+        error: 'No tienes permisos para consultar la trazabilidad de ingresos.'
+      });
+    }
+    if (!supabase) {
+      return res.status(503).json({
+        success: false,
+        code: 'SUPABASE_NOT_CONFIGURED',
+        error: 'Supabase no está configurado en las variables privadas del servidor.'
+      });
+    }
+    try {
+      const { data, error } = await supabase
+        .from('trazabilidad_login')
+        .select('id,usuario,rol,fecha_ingreso')
+        .order('fecha_ingreso', { ascending: false })
+        .limit(150);
+
+      if (error) {
+        if (error.code === 'PGRST205') {
+          return res.status(200).json({ success: false, code: 'MISSING_TABLE', data: [] });
+        }
+        return res.status(500).json({ success: false, error: error.message });
+      }
+
+      res.setHeader('Cache-Control', 'no-store');
+      return res.json({ success: true, data: data || [] });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err?.message || 'Error consultando trazabilidad' });
     }
   });
 

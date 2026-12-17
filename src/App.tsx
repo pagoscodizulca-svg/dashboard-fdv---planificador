@@ -13,7 +13,6 @@ import {
 } from './services/googleSheetsService';
 import { Lock, User as UserIcon, AlertCircle, ShieldCheck, Building2 } from 'lucide-react';
 import { UserCircle, ScanText, ChevronDown, LogOut, Activity, Route, Sparkles, ShoppingCart, Database } from 'lucide-react';
-import { supabase, hasValidSupabaseConfig } from './lib/supabase';
 import {
   verifyServerSession,
   clearAuthSession,
@@ -691,19 +690,8 @@ export default function App() {
     };
   }, [isLoggedIn, activeSucursal]);
 
-  // Sesión de autenticación Supabase
-  useEffect(() => {
-    if (!hasValidSupabaseConfig) return;
-    supabase.auth.getSession().then(({ data: { session } }) => {
-      setSession(session);
-    }).catch(() => {});
-    const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, session) => {
-      setSession(session);
-    });
-    return () => {
-      subscription?.unsubscribe();
-    };
-  }, []);
+  // Autenticación gobernada 100% vía JWT de servidor (`/api/auth/login` y `/api/auth/me`);
+  // cero cliente Supabase directo en el navegador.
 
   const [isSubmittingLogin, setIsSubmittingLogin] = useState(false);
 
@@ -816,17 +804,6 @@ export default function App() {
         setActiveTab('COBROS_OCR');
       }
       setIsLoggedIn(true);
-
-      if (hasValidSupabaseConfig) {
-        supabase.from('trazabilidad_login').insert([{
-          usuario: usuarioUpper,
-          rol: role
-        }]).then(({ error }) => {
-          if (error && error.code !== 'PGRST205') {
-            console.error("No se pudo guardar la trazabilidad:", error.message);
-          }
-        });
-      }
     } catch (err: any) {
       setLoginError('Error de conexión con el servidor de autenticación');
     } finally {
