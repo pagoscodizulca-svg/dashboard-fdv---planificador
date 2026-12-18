@@ -32,7 +32,12 @@ import {
   getWeekRange,
   countVendorDegustacionesInWeek,
   getNextAvailableBookingDate,
-  syncAllDegustacionesToGerencia
+  syncAllDegustacionesToGerencia,
+  isDegustacionDateAllowed,
+  isSpecialEnabledDegustacionDate,
+  isSpecialDisabledDegustacionDate,
+  isSpecialScheduleActive,
+  SPECIAL_ENABLED_DEGUSTACION_DATES
 } from '../services/degustacionesService';
 import { getStoredSucursal } from '../services/authService';
 import { normalizeSucursal } from '../utils/sucursalScope';
@@ -70,6 +75,7 @@ export const DegustacionesTab: React.FC<DegustacionesTabProps> = ({
   const isCentro = effectiveSucursal === 'CENTRO';
   const sucursalDisplayLabel = isCentro ? 'Centro (Valencia)' : 'Occidente (Zulia)';
   const isManager = userRole === 'ADMIN' || userRole === 'COORDINADORA';
+  const specialScheduleActive = isSpecialScheduleActive();
 
   // Sub-tabs unificadas: Disponibilidad, Agendar, Historial
   type SubTab = 'disponibilidad' | 'agendar' | 'historial';
@@ -545,11 +551,19 @@ export const DegustacionesTab: React.FC<DegustacionesTabProps> = ({
       return;
     }
 
-    // 2. Validar día de la semana (solo Jueves, Viernes y Sábado)
-    const targetD = new Date(formFecha + 'T00:00:00');
-    const dayOfWeek = targetD.getDay();
-    if (dayOfWeek !== 4 && dayOfWeek !== 5 && dayOfWeek !== 6) {
-      setFormErrorMessage('El calendario solo permite agendar degustaciones los días Jueves, Viernes y Sábados.');
+    // 2. Validar día habilitado (Jueves, Viernes y Sábado + jornada especial 21, 22 y 23 de diciembre)
+    if (!isDegustacionDateAllowed(formFecha)) {
+      if (isSpecialDisabledDegustacionDate(formFecha)) {
+        setFormErrorMessage(
+          'Fecha no laborable (semana especial de Navidad). Para esta semana las degustaciones están habilitadas únicamente los días Lunes 21, Martes 22 y Miércoles 23 de diciembre.'
+        );
+      } else {
+        setFormErrorMessage(
+          isSpecialScheduleActive()
+            ? 'El calendario solo permite agendar degustaciones los días Jueves, Viernes y Sábados (y de forma especial Lunes 21, Martes 22 y Miércoles 23 de diciembre).'
+            : 'El calendario solo permite agendar degustaciones los días Jueves, Viernes y Sábados.'
+        );
+      }
       return;
     }
 
@@ -975,7 +989,11 @@ export const DegustacionesTab: React.FC<DegustacionesTabProps> = ({
                 </span>
               </div>
               <p className="text-xs sm:text-sm text-neutral-400">
-                Agendamiento multisede ({sucursalDisplayLabel}): Jueves, Viernes y Sábados | Cierre Lunes 5:00 PM | Máx. 5 por vendedor/semana | 18 cupos diarios ({effectiveSucursal}) → Trade Marketing.
+                Agendamiento multisede ({sucursalDisplayLabel}):{' '}
+                {specialScheduleActive
+                  ? 'Jornada especial Lun 21, Mar 22 y Mié 23 Dic (regular: Jue, Vie y Sáb)'
+                  : 'Jueves, Viernes y Sábados'}{' '}
+                | Cierre Lunes 5:00 PM | Máx. 5 por vendedor/semana | 18 cupos diarios ({effectiveSucursal}) → Trade Marketing.
               </p>
             </div>
           </div>
@@ -1292,12 +1310,51 @@ export const DegustacionesTab: React.FC<DegustacionesTabProps> = ({
               )}
             </div>
 
-            {/* BLOQUE 2: FECHA, TURNO Y HORA (SOLO JUEVES, VIERNES Y SÁBADOS) */}
+            {/* BLOQUE 2: FECHA, TURNO Y HORA (JORNADA ESPECIAL + JUEVES, VIERNES Y SÁBADOS) */}
             <div className="bg-neutral-900/40 border border-neutral-800/80 rounded-xl p-4 sm:p-5 space-y-4">
-              <h3 className="text-xs font-sans font-bold text-red-400 uppercase tracking-wider flex items-center gap-1.5">
-                <CalendarIcon className="w-4 h-4" />
-                2. Fecha y Horario (Solo Jueves, Viernes y Sábados)
-              </h3>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3 className="text-xs font-sans font-bold text-red-400 uppercase tracking-wider flex items-center gap-1.5">
+                  <CalendarIcon className="w-4 h-4" />
+                  2. Fecha y Horario ({specialScheduleActive ? 'Jornada Especial 21, 22 y 23 Dic · Regular: Jue-Vie-Sáb' : 'Solo Jueves, Viernes y Sábados'})
+                </h3>
+                {specialScheduleActive && (
+                  <span className="text-[10px] font-mono font-bold text-emerald-300 bg-emerald-950/50 border border-emerald-700/70 px-2.5 py-1 rounded-lg uppercase">
+                    Semana Especial: Lun 21 · Mar 22 · Mié 23 Dic
+                  </span>
+                )}
+              </div>
+
+              {specialScheduleActive && (
+                <div className="p-3 bg-emerald-950/35 border border-emerald-800/60 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                  <span className="text-xs text-emerald-200 leading-snug">
+                    <strong className="text-emerald-300">Jornada Especial de Navidad:</strong> Degustaciones habilitadas para <strong>Lunes 21, Martes 22 y Miércoles 23 de diciembre</strong> (Jue 24, Vie 25 y Sáb 26 no laborables).
+                  </span>
+                  <div className="flex flex-wrap gap-1.5 shrink-0">
+                    {SPECIAL_ENABLED_DEGUSTACION_DATES.map((dateIso) => {
+                      const dObj = new Date(dateIso + 'T00:00:00');
+                      const shortLabel = dObj.toLocaleDateString('es-VE', { weekday: 'short', day: 'numeric', month: 'short' });
+                      const isPicked = formFecha === dateIso;
+                      return (
+                        <button
+                          key={dateIso}
+                          type="button"
+                          onClick={() => {
+                            setFormFecha(dateIso);
+                            setSelectedCalendarDate(dateIso);
+                          }}
+                          className={`px-2.5 py-1.5 rounded-lg text-[11px] font-mono font-bold capitalize border transition-all cursor-pointer ${
+                            isPicked
+                              ? 'bg-emerald-600 text-white border-emerald-400 shadow-sm'
+                              : 'bg-neutral-900 text-emerald-300 border-emerald-800/70 hover:bg-emerald-950/80'
+                          }`}
+                        >
+                          {shortLabel}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
 
               <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
                 {/* FECHA */}
@@ -1318,9 +1375,17 @@ export const DegustacionesTab: React.FC<DegustacionesTabProps> = ({
                     <div className="mt-1.5 text-[10px]">
                       {(() => {
                         const d = new Date(formFecha + 'T00:00:00');
-                        const day = d.getDay();
-                        const isAllowed = day === 4 || day === 5 || day === 6;
+                        const isSpecial = isSpecialEnabledDegustacionDate(formFecha);
+                        const isSpecialDisabled = isSpecialDisabledDegustacionDate(formFecha);
+                        const isAllowed = isDegustacionDateAllowed(formFecha);
                         const dayName = d.toLocaleDateString('es-VE', { weekday: 'long' });
+                        if (isSpecial) {
+                          return (
+                            <span className="text-emerald-400 font-bold flex items-center gap-1 capitalize">
+                              <CheckCircle2 className="w-3 h-3" /> Día habilitado por jornada especial ({dayName})
+                            </span>
+                          );
+                        }
                         if (isAllowed) {
                           return (
                             <span className="text-emerald-400 font-bold flex items-center gap-1 capitalize">
@@ -1328,9 +1393,16 @@ export const DegustacionesTab: React.FC<DegustacionesTabProps> = ({
                             </span>
                           );
                         }
+                        if (isSpecialDisabled) {
+                          return (
+                            <span className="text-red-400 font-bold flex items-center gap-1">
+                              <AlertTriangle className="w-3 h-3 shrink-0" /> Día no laborable (semana especial). Usa Lun 21, Mar 22 o Mié 23 Dic
+                            </span>
+                          );
+                        }
                         return (
                           <span className="text-red-400 font-bold flex items-center gap-1 capitalize">
-                            <AlertTriangle className="w-3 h-3" /> Solo Jueves, Viernes o Sábados (seleccionaste {dayName})
+                            <AlertTriangle className="w-3 h-3" /> {specialScheduleActive ? 'Solo Lun 21–Mié 23 Dic o Jue, Vie y Sáb' : 'Solo Jueves, Viernes o Sábados'} (seleccionaste {dayName})
                           </span>
                         );
                       })()}
@@ -1664,7 +1736,13 @@ export const DegustacionesTab: React.FC<DegustacionesTabProps> = ({
                   Calendario de Cupos y Disponibilidad
                 </h2>
                 <p className="text-xs text-neutral-400 mt-0.5">
-                  Días habilitados: <strong className="text-white">Jueves, Viernes y Sábados</strong> | Cierre de agendamiento: <strong className="text-red-400">Lunes 5:00 PM posterior</strong>.
+                  Días habilitados: <strong className="text-white">Jueves, Viernes y Sábados</strong>
+                  {specialScheduleActive && (
+                    <>
+                      {' '}• <strong className="text-emerald-400">Jornada especial: Lun 21, Mar 22 y Mié 23 Dic</strong>
+                    </>
+                  )}{' '}
+                  | Cierre regular: <strong className="text-red-400">Lunes 5:00 PM</strong>.
                 </p>
               </div>
 
@@ -1693,7 +1771,7 @@ export const DegustacionesTab: React.FC<DegustacionesTabProps> = ({
               <div className="flex flex-wrap gap-3 items-center">
                 <span className="flex items-center gap-1.5">
                   <span className="w-2.5 h-2.5 rounded-full bg-emerald-500 shrink-0" />
-                  Disponible (Jue-Vie-Sáb)
+                  Disponible ({specialScheduleActive ? '21-23 Dic · Jue-Vie-Sáb' : 'Jue-Vie-Sáb'})
                 </span>
                 <span className="flex items-center gap-1.5">
                   <span className="w-2.5 h-2.5 rounded-full bg-amber-500 shrink-0" />
@@ -1714,15 +1792,21 @@ export const DegustacionesTab: React.FC<DegustacionesTabProps> = ({
             </div>
 
             {/* DÍAS DE LA SEMANA */}
-            <div className="grid grid-cols-7 gap-1 sm:gap-2 mb-2 text-center text-[10px] font-sans font-bold text-neutral-400 uppercase tracking-wider">
-              <span className="text-neutral-600">Dom</span>
-              <span className="text-neutral-600">Lun</span>
-              <span className="text-neutral-600">Mar</span>
-              <span className="text-neutral-600">Mié</span>
-              <span className="text-red-400 font-extrabold">Jue</span>
-              <span className="text-red-400 font-extrabold">Vie</span>
-              <span className="text-red-400 font-extrabold">Sáb</span>
-            </div>
+            {(() => {
+              const isViewingDec2026 =
+                currentMonthDate.getFullYear() === 2026 && currentMonthDate.getMonth() === 11;
+              return (
+                <div className="grid grid-cols-7 gap-1 sm:gap-2 mb-2 text-center text-[10px] font-sans font-bold text-neutral-400 uppercase tracking-wider">
+                  <span className="text-neutral-600">Dom</span>
+                  <span className={isViewingDec2026 ? 'text-emerald-400 font-extrabold' : 'text-neutral-600'}>Lun</span>
+                  <span className={isViewingDec2026 ? 'text-emerald-400 font-extrabold' : 'text-neutral-600'}>Mar</span>
+                  <span className={isViewingDec2026 ? 'text-emerald-400 font-extrabold' : 'text-neutral-600'}>Mié</span>
+                  <span className="text-red-400 font-extrabold">Jue</span>
+                  <span className="text-red-400 font-extrabold">Vie</span>
+                  <span className="text-red-400 font-extrabold">Sáb</span>
+                </div>
+              );
+            })()}
 
             {/* GRID DE FECHAS */}
             <div className="grid grid-cols-7 gap-1 sm:gap-2">
@@ -1731,12 +1815,14 @@ export const DegustacionesTab: React.FC<DegustacionesTabProps> = ({
                   return <div key={idx} className="min-h-[52px] sm:h-18 bg-neutral-950/20 rounded-xl border border-neutral-900/20 opacity-20" />;
                 }
 
-                const isAllowedDay = cDay.dayOfWeek === 4 || cDay.dayOfWeek === 5 || cDay.dayOfWeek === 6;
+                const isSpecialDay = isSpecialEnabledDegustacionDate(cDay.dateStr);
+                const isSpecialDisabled = isSpecialDisabledDegustacionDate(cDay.dateStr);
+                const isAllowedDay = isDegustacionDateAllowed(cDay.dateStr);
                 const avail = checkDateAvailability(cDay.dateStr, branchScopedDegustaciones, config, effectiveSucursal);
                 const isSelected = selectedCalendarDate === cDay.dateStr;
 
                 let badgeColor = 'bg-neutral-950 border-neutral-900 text-neutral-600 opacity-40 cursor-not-allowed';
-                let statusText = 'No habilitado';
+                let statusText = isSpecialDisabled ? 'No laborable' : 'No habilitado';
 
                 if (isAllowedDay) {
                   if (avail.disponible) {
@@ -1744,7 +1830,9 @@ export const DegustacionesTab: React.FC<DegustacionesTabProps> = ({
                       badgeColor = 'bg-amber-950/30 border-amber-800/60 text-amber-300 hover:border-amber-500 cursor-pointer';
                       statusText = `${avail.cuposDisponibles} cupos`;
                     } else {
-                      badgeColor = 'bg-emerald-950/30 border-emerald-800/60 text-emerald-300 hover:border-emerald-500 cursor-pointer';
+                      badgeColor = isSpecialDay
+                        ? 'bg-emerald-950/50 border-emerald-600/80 text-emerald-200 hover:border-emerald-400 cursor-pointer'
+                        : 'bg-emerald-950/30 border-emerald-800/60 text-emerald-300 hover:border-emerald-500 cursor-pointer';
                       statusText = `${avail.cuposDisponibles} cupos`;
                     }
                   } else if (avail.cuposOcupados >= avail.cuposTotales && avail.cuposTotales > 0) {
@@ -1767,11 +1855,18 @@ export const DegustacionesTab: React.FC<DegustacionesTabProps> = ({
                       isSelected ? 'ring-2 ring-red-500 border-red-500 scale-[1.02] shadow-lg shadow-red-900/30 bg-red-950/20' : ''
                     }`}
                   >
-                    <div className="flex items-center justify-between">
+                    <div className="flex items-center justify-between gap-1">
                       <span className={`font-bold text-xs sm:text-sm ${isAllowedDay ? 'text-white' : 'text-neutral-600'}`}>
                         {cDay.dayNumber}
                       </span>
-                      {isSelected && <span className="w-1.5 h-1.5 rounded-full bg-red-500" />}
+                      <div className="flex items-center gap-1">
+                        {isSpecialDay && (
+                          <span className="text-[7px] sm:text-[8px] font-mono font-bold uppercase px-1 py-0.2 rounded bg-emerald-500/20 border border-emerald-400/50 text-emerald-300 hidden sm:inline">
+                            Esp
+                          </span>
+                        )}
+                        {isSelected && <span className="w-1.5 h-1.5 rounded-full bg-red-500" />}
+                      </div>
                     </div>
                     <div className="text-[9px] sm:text-[10px] font-sans font-medium truncate leading-tight">
                       {statusText}

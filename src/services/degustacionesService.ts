@@ -29,6 +29,49 @@ export const DEFAULT_CONFIG: DegustacionConfig = {
   anticipacionMinimaDias: 2
 };
 
+/**
+ * Semana especial laboral (Navidad 2026):
+ * Solo se labora Lunes 21, Martes 22 y Miércoles 23 de diciembre.
+ * Se habilitan esas fechas para degustaciones y se inhabilitan Jueves 24, Viernes 25 y Sábado 26.
+ * A partir del resto de semanas aplica el esquema regular (Jueves, Viernes y Sábados).
+ */
+export const SPECIAL_ENABLED_DEGUSTACION_DATES: readonly string[] = [
+  '2026-12-21',
+  '2026-12-22',
+  '2026-12-23'
+];
+
+export const SPECIAL_DISABLED_DEGUSTACION_DATES: readonly string[] = [
+  '2026-12-24',
+  '2026-12-25',
+  '2026-12-26'
+];
+
+export function isSpecialEnabledDegustacionDate(dateStr: string): boolean {
+  return SPECIAL_ENABLED_DEGUSTACION_DATES.includes(String(dateStr || '').trim());
+}
+
+export function isSpecialDisabledDegustacionDate(dateStr: string): boolean {
+  return SPECIAL_DISABLED_DEGUSTACION_DATES.includes(String(dateStr || '').trim());
+}
+
+export function isDegustacionDateAllowed(dateStr: string): boolean {
+  const clean = String(dateStr || '').trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(clean)) return false;
+  if (isSpecialEnabledDegustacionDate(clean)) return true;
+  if (isSpecialDisabledDegustacionDate(clean)) return false;
+  const d = new Date(clean + 'T00:00:00');
+  if (Number.isNaN(d.getTime())) return false;
+  const day = d.getDay();
+  return day === 4 || day === 5 || day === 6;
+}
+
+export function isSpecialScheduleActive(referenceDate: Date = new Date()): boolean {
+  const lastSpecialDate = SPECIAL_ENABLED_DEGUSTACION_DATES[SPECIAL_ENABLED_DEGUSTACION_DATES.length - 1];
+  if (!lastSpecialDate) return false;
+  return formatYMD(referenceDate) <= lastSpecialDate;
+}
+
 const TEST_IDS_TO_EXCLUDE = [
   'deg-001',
   'deg-002',
@@ -863,23 +906,26 @@ export function countVendorDegustacionesInWeek(
   }).length;
 }
 
-export function getNextAvailableBookingDate(): string {
-  const now = new Date();
+export function getNextAvailableBookingDate(referenceDate: Date = new Date()): string {
+  const now = new Date(referenceDate.getTime());
+  const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
   for (let i = 0; i < 45; i++) {
-    const testDate = new Date();
-    testDate.setDate(now.getDate() + i);
-    const day = testDate.getDay();
-    if (day === 4 || day === 5 || day === 6) {
-      const dateStr = formatYMD(testDate);
-      const mondayDeadline = getMondayDeadlineForWeek(dateStr);
-      if (now.getTime() <= mondayDeadline.getTime()) {
-        return dateStr;
-      }
+    const testDate = new Date(todayStart.getFullYear(), todayStart.getMonth(), todayStart.getDate() + i);
+    const dateStr = formatYMD(testDate);
+    if (!isDegustacionDateAllowed(dateStr)) continue;
+
+    if (isSpecialEnabledDegustacionDate(dateStr)) {
+      return dateStr;
+    }
+
+    const mondayDeadline = getMondayDeadlineForWeek(dateStr);
+    const diffDays = Math.ceil((testDate.getTime() - todayStart.getTime()) / (1000 * 60 * 60 * 24));
+    if (now.getTime() <= mondayDeadline.getTime() && diffDays >= DEFAULT_CONFIG.anticipacionMinimaDias) {
+      return dateStr;
     }
   }
-  const fallback = new Date();
-  fallback.setDate(fallback.getDate() + 7);
-  while (fallback.getDay() !== 4) {
+  const fallback = new Date(todayStart.getFullYear(), todayStart.getMonth(), todayStart.getDate() + 7);
+  while (!isDegustacionDateAllowed(formatYMD(fallback))) {
     fallback.setDate(fallback.getDate() + 1);
   }
   return formatYMD(fallback);
@@ -894,7 +940,8 @@ export function checkDateAvailability(
   dateStr: string,
   degustaciones: Degustacion[],
   config: DegustacionConfig = DEFAULT_CONFIG,
-  activeSucursal?: Sucursal | null
+  activeSucursal?: Sucursal | null,
+  referenceDate: Date = new Date()
 ): {
   disponible: boolean;
   cuposTotales: number;
@@ -913,8 +960,8 @@ export function checkDateAvailability(
   degustacionesEnFecha: Degustacion[];
 } {
   const targetDate = new Date(dateStr + 'T00:00:00');
-  const today = new Date();
-  today.setHours(0, 0, 0, 0);
+  const now = new Date(referenceDate.getTime());
+  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
 
   const maxManana = config.maxPorTurnoManana ?? 9;
   const maxTarde = config.maxPorTurnoTarde ?? 9;
@@ -959,9 +1006,7 @@ export function checkDateAvailability(
     };
   }
 
-  const dayOfWeek = targetDate.getDay();
-  if (dayOfWeek !== 4 && dayOfWeek !== 5 && dayOfWeek !== 6) {
-    const dayNames = ['Domingo', 'Lunes', 'Martes', 'Miércoles', 'Jueves', 'Viernes', 'Sábado'];
+  if (isSpecialDisabledDegustacionDate(dateStr)) {
     return {
       disponible: false,
       cuposTotales: 0,
@@ -971,7 +1016,7 @@ export function checkDateAvailability(
       cuposMananaDisponibles: 0,
       cuposTardeOcupados: 0,
       cuposTardeDisponibles: 0,
-      motivo: `Las degustaciones solo están habilitadas para los días Jueves, Viernes y Sábados (seleccionaste un ${dayNames[dayOfWeek]}).`,
+      motivo: 'Fecha no laborable (semana especial de Navidad). Para esta semana las degustaciones están habilitadas únicamente los días Lunes 21, Martes 22 y Miércoles 23 de diciembre.',
       turnosOcupados: [],
       horariosManana: buildHorarios(HORARIOS_MANANA, 'MAÑANA', [], true),
       horariosTarde: buildHorarios(HORARIOS_TARDE, 'TARDE', [], true),
@@ -981,19 +1026,23 @@ export function checkDateAvailability(
     };
   }
 
-  const now = new Date();
-  const mondayDeadline = getMondayDeadlineForWeek(dateStr);
-  if (now.getTime() > mondayDeadline.getTime()) {
+  const isSpecialEnabled = isSpecialEnabledDegustacionDate(dateStr);
+  const dayOfWeek = targetDate.getDay();
+  if (!isSpecialEnabled && dayOfWeek !== 4 && dayOfWeek !== 5 && dayOfWeek !== 6) {
+    const dayNames = ['Domingo', 'Lunes', 'Martes', 'Miércoles', 'Jueves', 'Viernes', 'Sábado'];
+    const specialNote = isSpecialScheduleActive(today)
+      ? ' (y de forma especial Lunes 21, Martes 22 y Miércoles 23 de diciembre)'
+      : '';
     return {
       disponible: false,
-      cuposTotales: totalMax,
+      cuposTotales: 0,
       cuposOcupados: 0,
       cuposDisponibles: 0,
       cuposMananaOcupados: 0,
       cuposMananaDisponibles: 0,
       cuposTardeOcupados: 0,
       cuposTardeDisponibles: 0,
-      motivo: 'El agendamiento para esta semana cerró el Lunes a las 5:00 PM. Por favor selecciona una fecha de la siguiente semana.',
+      motivo: `Las degustaciones solo están habilitadas para los días Jueves, Viernes y Sábados${specialNote} (seleccionaste un ${dayNames[dayOfWeek]}).`,
       turnosOcupados: [],
       horariosManana: buildHorarios(HORARIOS_MANANA, 'MAÑANA', [], true),
       horariosTarde: buildHorarios(HORARIOS_TARDE, 'TARDE', [], true),
@@ -1003,26 +1052,49 @@ export function checkDateAvailability(
     };
   }
 
-  const diffTime = targetDate.getTime() - today.getTime();
-  const diffDays = Math.ceil(diffTime / (1000 * 60 * 60 * 24));
-  if (diffDays < config.anticipacionMinimaDias) {
-    return {
-      disponible: false,
-      cuposTotales: totalMax,
-      cuposOcupados: 0,
-      cuposDisponibles: 0,
-      cuposMananaOcupados: 0,
-      cuposMananaDisponibles: 0,
-      cuposTardeOcupados: 0,
-      cuposTardeDisponibles: 0,
-      motivo: `Se requiere mínimo ${config.anticipacionMinimaDias} días de anticipación para coordinar promotoras y producto con Trade Marketing.`,
-      turnosOcupados: [],
-      horariosManana: buildHorarios(HORARIOS_MANANA, 'MAÑANA', [], true),
-      horariosTarde: buildHorarios(HORARIOS_TARDE, 'TARDE', [], true),
-      degustacionesManana: [],
-      degustacionesTarde: [],
-      degustacionesEnFecha: []
-    };
+  if (!isSpecialEnabled) {
+    const mondayDeadline = getMondayDeadlineForWeek(dateStr);
+    if (now.getTime() > mondayDeadline.getTime()) {
+      return {
+        disponible: false,
+        cuposTotales: totalMax,
+        cuposOcupados: 0,
+        cuposDisponibles: 0,
+        cuposMananaOcupados: 0,
+        cuposMananaDisponibles: 0,
+        cuposTardeOcupados: 0,
+        cuposTardeDisponibles: 0,
+        motivo: 'El agendamiento para esta semana cerró el Lunes a las 5:00 PM. Por favor selecciona una fecha de la siguiente semana.',
+        turnosOcupados: [],
+        horariosManana: buildHorarios(HORARIOS_MANANA, 'MAÑANA', [], true),
+        horariosTarde: buildHorarios(HORARIOS_TARDE, 'TARDE', [], true),
+        degustacionesManana: [],
+        degustacionesTarde: [],
+        degustacionesEnFecha: []
+      };
+    }
+
+    const diffTime = targetDate.getTime() - today.getTime();
+    const diffDays = Math.ceil(diffTime / (1000 * 60 * 60 * 24));
+    if (diffDays < config.anticipacionMinimaDias) {
+      return {
+        disponible: false,
+        cuposTotales: totalMax,
+        cuposOcupados: 0,
+        cuposDisponibles: 0,
+        cuposMananaOcupados: 0,
+        cuposMananaDisponibles: 0,
+        cuposTardeOcupados: 0,
+        cuposTardeDisponibles: 0,
+        motivo: `Se requiere mínimo ${config.anticipacionMinimaDias} días de anticipación para coordinar promotoras y producto con Trade Marketing.`,
+        turnosOcupados: [],
+        horariosManana: buildHorarios(HORARIOS_MANANA, 'MAÑANA', [], true),
+        horariosTarde: buildHorarios(HORARIOS_TARDE, 'TARDE', [], true),
+        degustacionesManana: [],
+        degustacionesTarde: [],
+        degustacionesEnFecha: []
+      };
+    }
   }
 
   if (config.diasBloqueados && config.diasBloqueados.includes(dateStr)) {

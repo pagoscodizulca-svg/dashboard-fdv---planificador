@@ -4,6 +4,12 @@ import {
   getMondayDeadlineForWeek,
   countVendorDegustacionesInWeek,
   checkDateAvailability,
+  getNextAvailableBookingDate,
+  isDegustacionDateAllowed,
+  isSpecialEnabledDegustacionDate,
+  isSpecialDisabledDegustacionDate,
+  SPECIAL_ENABLED_DEGUSTACION_DATES,
+  SPECIAL_DISABLED_DEGUSTACION_DATES,
   buildGerenciaSurveyPayload,
   buildTradeMarketingItem,
   sortDegustacionesOrdenadas,
@@ -336,6 +342,82 @@ describe('Unit: degustacionesService', () => {
       expect(result.disponible).toBe(false);
       expect(result.cuposDisponibles).toBe(0);
       expect(result.motivo).toContain('Cupo diario agotado');
+    });
+
+    it('should enable special holiday week dates Dec 21 (Mon), Dec 22 (Tue), Dec 23 (Wed) 2026 and disable Dec 24-26', () => {
+      expect(SPECIAL_ENABLED_DEGUSTACION_DATES).toEqual(['2026-12-21', '2026-12-22', '2026-12-23']);
+      expect(SPECIAL_DISABLED_DEGUSTACION_DATES).toEqual(['2026-12-24', '2026-12-25', '2026-12-26']);
+
+      const fridayDec18 = new Date(2026, 11, 18, 15, 0, 0);
+      const sundayDec20 = new Date(2026, 11, 20, 10, 0, 0);
+      const mondayDec21Evening = new Date(2026, 11, 21, 18, 30, 0);
+      const tuesdayDec22 = new Date(2026, 11, 22, 9, 0, 0);
+      const wednesdayDec23 = new Date(2026, 11, 23, 9, 0, 0);
+      const thursdayDec24 = new Date(2026, 11, 24, 9, 0, 0);
+
+      for (const specialDate of ['2026-12-21', '2026-12-22', '2026-12-23']) {
+        expect(isDegustacionDateAllowed(specialDate)).toBe(true);
+        expect(isSpecialEnabledDegustacionDate(specialDate)).toBe(true);
+
+        const availFri = checkDateAvailability(specialDate, [], DEFAULT_CONFIG, 'OCCIDENTE', fridayDec18);
+        expect(availFri.disponible).toBe(true);
+        expect(availFri.cuposTotales).toBe(18);
+        expect(availFri.cuposMananaDisponibles).toBe(9);
+        expect(availFri.cuposTardeDisponibles).toBe(9);
+
+        // Even on Sunday Dec 20 (< 2 days ahead), Dec 21 must remain bookable
+        const availSun = checkDateAvailability(specialDate, [], DEFAULT_CONFIG, 'CENTRO', sundayDec20);
+        expect(availSun.disponible).toBe(true);
+      }
+
+      // On Monday Dec 21 after 5 PM, Dec 22 and Dec 23 remain available (special week)
+      expect(checkDateAvailability('2026-12-22', [], DEFAULT_CONFIG, 'OCCIDENTE', mondayDec21Evening).disponible).toBe(true);
+      expect(checkDateAvailability('2026-12-23', [], DEFAULT_CONFIG, 'OCCIDENTE', mondayDec21Evening).disponible).toBe(true);
+
+      // On Tuesday Dec 22, Monday Dec 21 is past and rejected, while Dec 22 and Dec 23 remain available
+      const pastMon = checkDateAvailability('2026-12-21', [], DEFAULT_CONFIG, 'OCCIDENTE', tuesdayDec22);
+      expect(pastMon.disponible).toBe(false);
+      expect(pastMon.motivo).toContain('ha pasado');
+      expect(checkDateAvailability('2026-12-22', [], DEFAULT_CONFIG, 'OCCIDENTE', tuesdayDec22).disponible).toBe(true);
+      expect(checkDateAvailability('2026-12-23', [], DEFAULT_CONFIG, 'OCCIDENTE', tuesdayDec22).disponible).toBe(true);
+
+      // Dec 24, 25, 26 are explicitly disabled (non-working days of that special week)
+      for (const disabledDate of ['2026-12-24', '2026-12-25', '2026-12-26']) {
+        expect(isDegustacionDateAllowed(disabledDate)).toBe(false);
+        expect(isSpecialDisabledDegustacionDate(disabledDate)).toBe(true);
+        const res = checkDateAvailability(disabledDate, [], DEFAULT_CONFIG, 'OCCIDENTE', fridayDec18);
+        expect(res.disponible).toBe(false);
+        expect(res.motivo).toContain('Fecha no laborable');
+      }
+
+      // getNextAvailableBookingDate transitions cleanly through the special week and back to Thu-Sat
+      expect(getNextAvailableBookingDate(fridayDec18)).toBe('2026-12-21');
+      expect(getNextAvailableBookingDate(sundayDec20)).toBe('2026-12-21');
+      expect(getNextAvailableBookingDate(tuesdayDec22)).toBe('2026-12-22');
+      expect(getNextAvailableBookingDate(wednesdayDec23)).toBe('2026-12-23');
+      expect(getNextAvailableBookingDate(thursdayDec24)).toBe('2026-12-31');
+
+      // Trade Marketing payload formatting works for special dates (21/12/2026)
+      const tradeItem = buildTradeMarketingItem({
+        id: 'deg-xmas-21',
+        sucursal: 'OCCIDENTE',
+        clienteCodigo: 'C-100',
+        clienteNombre: 'SUPERMERCADO NAVIDAD',
+        vendedorNombre: 'OSCAR ORTIZ',
+        vendedorId: 'OSCAR ORTIZ',
+        ruta: 'OSCAR ORTIZ',
+        fecha: '2026-12-21',
+        turno: 'MAÑANA',
+        hora: '09:00 AM - 01:00 PM',
+        productos: ['ESPALDA', 'MORTADELA'],
+        kilosEstimados: 5,
+        personasEstimadas: 150,
+        requierePromotora: true,
+        materialPop: true,
+        estado: 'SOLICITADA',
+        createdAt: '2026-12-18T15:00:00Z'
+      });
+      expect(tradeItem.date).toBe('21/12/2026');
     });
   });
 
